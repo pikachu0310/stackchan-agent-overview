@@ -24,6 +24,11 @@ const tools = [
     description: 'スピーカーの音量を変える（0〜100）。',
     inputSchema: { type: 'object', properties: { volume: { type: 'integer' } }, required: ['volume'] },
   },
+  {
+    name: 'set_voice', device: 'voice',
+    description: '自分の話す速さと声を変える。speed は 0.8〜1.6（ふだん 1.1、大きいほど速い）。speaker は VOICEVOX の話者番号（3 ずんだもん、8 春日部つむぎ、2 四国めたん、13 青山龍星 など）。「速い」「聞き取りにくい」と言われたら speed を 0.1 ずつ下げる。設定は残る。',
+    inputSchema: { type: 'object', properties: { speed: { type: 'number' }, speaker: { type: 'integer' } } },
+  },
 ]
 
 const send = m => process.stdout.write(JSON.stringify(m) + '\n')

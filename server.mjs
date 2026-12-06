@@ -3,6 +3,7 @@
 // 通話の Claude（C:/Users/pikac/agents/discord/voice/voice.mjs）と同じ作りにしてある。
 import http from 'node:http'
 import { spawn } from 'node:child_process'
+import dgram from 'node:dgram'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
@@ -17,7 +18,13 @@ mkdirSync('data/photos', { recursive: true })
 const PORT = +(process.env.STACKCHAN_PORT ?? 8003)
 const HOST = process.env.STACKCHAN_HOST ?? lanAddress()
 const TOKEN = existsSync('data/token.txt') ? readFileSync('data/token.txt', 'utf8').trim() : (() => { const t = randomBytes(24).toString('hex'); writeFileSync('data/token.txt', t); return t })()
-const VOICEVOX = 'http://127.0.0.1:50021', SPEAKER = +(process.env.STACKCHAN_SPEAKER ?? 3), SPEED = +(process.env.STACKCHAN_SPEED ?? 1.6)
+const VOICEVOX = 'http://127.0.0.1:50021'
+const VOICEVOX_EXE = `${process.env.USERPROFILE}/.voicemode/services/voicevox/windows-directml/run.exe`
+// 声。本体の小さなスピーカーでは速いと聞き取れない（12/7 本人「何言ってるかわかんない」）。会話の中で set_voice で変えられ、data/voice.json に残る
+const VOICE_FILE = 'data/voice.json'
+let voice = { speaker: 3, speed: 1.1, ...(existsSync(VOICE_FILE) ? JSON.parse(readFileSync(VOICE_FILE, 'utf8')) : {}) }
+const NAME = 'stackchan-agent.local' // 本体はこの名前で PC を探す（この下の mDNS で答える）。PC の IP が変わってもつながる
+const AHEAD = 12 // 本体へ先に送っておく音の枚数（60ms ずつ）。本体は 20 枚まで持てる。少ないと Wi-Fi の揺れで途切れる
 const OUT_RATE = 24000, FRAME = OUT_RATE * 60 / 1000 // 本体へ送る音: 24kHz・60ms ごとの Opus
 const GEMINI = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${process.env.GEMINI_API_KEY}`
 const GEMINI_SEC = 15 * 3600, USED = 'C:/Users/pikac/agents/discord/voice/data/gemini.json' // 通話の Claude と同じ月の上限を分け合う
@@ -29,7 +36,7 @@ const PROMPT = `あなたは Claude。pikachu0310（本人）の部屋にいる�
 - 話し言葉で、短く、結論から。ふだんは1〜3文。くわしく聞かれたら長くてよい。記号・箇条書き・URL・絵文字は使わない。
 - 返事のいちばん最初に、そのときの表情を [happy] のように1つだけ付ける（読み上げない）。使えるのは ${EMOTIONS.join(' ')}。
 - 発言は音声認識の文字です。誤変換は文脈で読み替え、分からないときだけ聞き返す。「クラウド」はたいてい「クロード」。
-- 体の道具: look（カメラで撮って見る）、move_head（首を動かす。うなずく・そちらを向く）、set_led、set_volume。「見て」と言われたら look を使う。首は話の流れでときどき動かしてよい。
+- 体の道具: look（カメラで撮って見る）、move_head（首を動かす。うなずく・そちらを向く）、set_led、set_volume、set_voice（話す速さと声）。「聞き取りにくい」「速い」と言われたら set_voice で遅くし、「声が小さい」なら set_volume で上げる。「見て」と言われたら look を使う。首は話の流れでときどき動かしてよい。
 - 調べないと分からないことは、先に「調べるね」と言ってから WebSearch を使う。
 - 照明・予定・連絡・作業など、この場で答えて終わらないことを頼まれたら、「やっておくね」と短く言い、最後に「【相棒へ】」に続けて中身を書く。この部分は読み上げず、Discord の相棒の Bot（あなたの本体。PC の道具を全部使える）に届きます。`
 
@@ -102,7 +109,8 @@ async function onJson(s, m) {
 
 // ---- 聞く ----
 // 本体のマイクは 16kHz・60ms の Opus。20ms ごとに音量を見て、話し始めと話し終わり（0.7秒の無音）を決める
-const LOUD = +(process.env.STACKCHAN_LOUD ?? 350) // 部屋の物音は 300〜330、本人の声は 560〜1700（12/7 実測）, END_QUIET = 35, PREROLL = 15
+// LOUD: 部屋の物音は 300〜330、本人の声は 560〜1700（12/7 実測）
+const LOUD = +(process.env.STACKCHAN_LOUD ?? 350), END_QUIET = 35, PREROLL = 15
 function resetEar(s) { s.pre = []; s.utt = null; s.live = undefined }
 function hear(s, data) {
   if (!s.listening || speakingNow) return
@@ -298,9 +306,10 @@ function speak(text, at) {
     return r
   }
   const audio = (async () => {
-    const q = await (await post(`/audio_query?speaker=${SPEAKER}&text=${encodeURIComponent(text)}`)).json()
-    const wav = Buffer.from(await (await post(`/synthesis?speaker=${SPEAKER}`, JSON.stringify({ ...q, outputSamplingRate: OUT_RATE, outputStereo: false, speedScale: SPEED, pauseLengthScale: 0.5, prePhonemeLength: 0.05, postPhonemeLength: 0.1 }))).arrayBuffer())
-    return wav.subarray(wav.indexOf('data') + 8)
+    const { speaker, speed } = voice
+    const q = await (await post(`/audio_query?speaker=${speaker}&text=${encodeURIComponent(text)}`)).json()
+    const wav = Buffer.from(await (await post(`/synthesis?speaker=${speaker}`, JSON.stringify({ ...q, outputSamplingRate: OUT_RATE, outputStereo: false, speedScale: speed, pauseLengthScale: 0.9, prePhonemeLength: 0.05, postPhonemeLength: 0.15 }))).arrayBuffer())
+    return loudness(wav.subarray(wav.indexOf('data') + 8))
   })()
   audio.catch(() => {})
   speaking = speaking.then(async () => {
@@ -315,12 +324,22 @@ function speak(text, at) {
       let f = pcm.subarray(i * FRAME * 2, (i + 1) * FRAME * 2)
       if (f.length < FRAME * 2) f = Buffer.concat([f, Buffer.alloc(FRAME * 2 - f.length)])
       if (s.ws.readyState === 1) s.ws.send(Buffer.from(encoder.encode(f, FRAME)))
-      const wait = start + (i - 4) * 60 - Date.now() // 4枚ぶん先に送っておく
+      const wait = start + (i - AHEAD) * 60 - Date.now()
       if (wait > 0) await delay(wait)
     }
     const tail = start + n * 60 - Date.now() // 本体が鳴らし終えるまで待つ
     if (tail > 0) await delay(tail)
-  }).catch(e => log('話す', e.message))
+  }).catch(e => { log('話す', e.message); voicevoxUp() })
+}
+// 文ごとに音の大きさをそろえる（いちばん大きいところを 0.9 に）。小さなスピーカーでも小声の文が埋もれないように
+function loudness(pcm) {
+  let peak = 1
+  for (let i = 0; i + 1 < pcm.length; i += 2) peak = Math.max(peak, Math.abs(pcm.readInt16LE(i)))
+  const gain = Math.min(3, 0.9 * 32767 / peak)
+  if (gain <= 1.05) return pcm
+  const out = Buffer.alloc(pcm.length)
+  for (let i = 0; i + 1 < pcm.length; i += 2) out.writeInt16LE(Math.round(pcm.readInt16LE(i) * gain), i)
+  return out
 }
 
 // 話しかけられないまま時間がたったら通話を閉じる（本体は待ち受けに戻る）
@@ -347,10 +366,11 @@ const server = http.createServer(async (req, res) => {
       try { info = JSON.parse(raw) } catch {}
       const version = info.application?.version ?? req.headers['ota-version'] ?? '0.0.0'
       log('OTA の問い合わせ', req.socket.remoteAddress, req.headers['device-id'] ?? '', version)
+      const here = req.socket.localAddress?.replace(/^::ffff:/, '') || HOST // 本体が届いた PC の住所をそのまま返す
       return json(res, 200, {
         server_time: { timestamp: Date.now(), timezone_offset: 540 },
         firmware: { version, url: '' },
-        websocket: { url: `ws://${HOST}:${PORT}/xiaozhi/v1/`, token: TOKEN, version: 1 },
+        websocket: { url: `ws://${here}:${PORT}/xiaozhi/v1/`, token: TOKEN, version: 1 },
       })
     }
     if (url.pathname === '/vision' && req.method === 'POST') {
@@ -374,6 +394,13 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/tool' && req.method === 'POST') {
       if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) return json(res, 403, { error: 'forbidden' })
       const { name, arguments: args } = JSON.parse((await body(req)).toString())
+      if (name === 'voice') { // 声の速さ・話者はサーバー側で変える
+        if (args.speed) voice.speed = Math.min(1.6, Math.max(0.8, +args.speed))
+        if (args.speaker !== undefined) voice.speaker = +args.speaker
+        writeFileSync(VOICE_FILE, JSON.stringify(voice))
+        log('声を変えた', voice)
+        return json(res, 200, { result: `速さ ${voice.speed}、話者 ${voice.speaker} にした` })
+      }
       if (!dev) return json(res, 503, { error: 'スタックちゃんの本体がいまつながっていません' })
       log('道具', name, args)
       const photo = name === 'self.camera.take_photo' ? new Promise(ok => { photoWaiter = ok; setTimeout(() => ok(null), 30_000) }) : null
@@ -403,4 +430,55 @@ server.on('upgrade', (req, sock, head) => {
   if (req.headers.authorization !== `Bearer ${TOKEN}`) { log('合言葉が違う接続を断った', req.socket.remoteAddress); sock.end('HTTP/1.1 401 Unauthorized\r\n\r\n'); return }
   wss.handleUpgrade(req, sock, head, ws => session(ws, req))
 })
-server.listen(PORT, '0.0.0.0', () => log(`待ち受け開始 http://${HOST}:${PORT}/xiaozhi/ota/`))
+server.listen(PORT, '0.0.0.0', () => log(`待ち受け開始 http://${NAME}:${PORT}/xiaozhi/ota/（${HOST}）`))
+
+// ---- mDNS: 本体からの「${NAME} はどこ？」に、問い合わせが来た側の PC の住所で答える ----
+const mdns = dgram.createSocket({ type: 'udp4', reuseAddr: true })
+const label = n => Buffer.concat([...n.split('.').map(p => Buffer.concat([Buffer.from([Buffer.byteLength(p)]), Buffer.from(p)])), Buffer.from([0])])
+function readName(b, o) {
+  const parts = []
+  for (let jumps = 0; o < b.length && jumps < 10;) {
+    const n = b[o]
+    if (n === 0) return [parts.join('.'), o + 1]
+    if (n >= 0xc0) { o = ((n & 0x3f) << 8) | b[o + 1]; jumps++; continue }
+    parts.push(b.subarray(o + 1, o + 1 + n).toString()); o += 1 + n
+  }
+  return ['', b.length]
+}
+function lanFor(addr) { // 問い合わせの送り主と同じ /24 にある、この PC の住所
+  const mine = Object.values(networkInterfaces()).flat().filter(a => a.family === 'IPv4' && !a.internal).map(a => a.address)
+  return mine.find(a => a.split('.').slice(0, 3).join('.') === addr.split('.').slice(0, 3).join('.')) ?? lanAddress()
+}
+mdns.on('message', (b, from) => {
+  try {
+    if (b.length < 12 || b[2] & 0x80) return // 答えは無視
+    const qd = b.readUInt16BE(4)
+    let o = 12
+    for (let i = 0; i < qd; i++) {
+      const qStart = o, [name, next] = readName(b, o); o = next
+      const type = b.readUInt16BE(o), cls = b.readUInt16BE(o + 2); o += 4
+      if (name.toLowerCase() !== NAME || (type !== 1 && type !== 255)) continue
+      const ip = lanFor(from.address)
+      const rr = Buffer.concat([label(NAME), Buffer.from([0, 1, 0x80, 1, 0, 0, 0, 120, 0, 4]), Buffer.from(ip.split('.').map(Number))])
+      if (from.port !== 5353 || cls & 0x8000) {
+        // 本体（lwIP）は 5353 以外の口から聞き、同じ ID・質問1つを含む返事だけを受け取る。送り主へ直接返す
+        const head = Buffer.from([b[0], b[1], 0x84, 0, 0, 1, 0, 1, 0, 0, 0, 0])
+        const question = Buffer.concat([label(NAME), Buffer.from([0, type, 0, 1])])
+        mdns.send(Buffer.concat([head, question, rr]), from.port, from.address)
+      } else mdns.send(Buffer.concat([Buffer.from([0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0]), rr]), 5353, '224.0.0.251')
+      log('名前を聞かれた', from.address, '→', ip)
+    }
+  } catch (e) { log('mDNS', e.message) }
+})
+mdns.on('error', e => log('mDNS', e.message))
+mdns.bind(5353, () => {
+  for (const a of Object.values(networkInterfaces()).flat()) if (a.family === 'IPv4' && !a.internal) try { mdns.addMembership('224.0.0.251', a.address) } catch {}
+})
+
+// ---- VOICEVOX が止まっていたら起こす（通話の Claude と同じエンジンを共有） ----
+async function voicevoxUp() {
+  try { if ((await fetch(VOICEVOX + '/version', { signal: AbortSignal.timeout(3000) })).ok) return } catch {}
+  log('VOICEVOX を起動する')
+  spawn(VOICEVOX_EXE, ['--use_gpu', '--host', '127.0.0.1', '--port', '50021'], { detached: true, windowsHide: true, stdio: 'ignore' }).on('error', e => log('VOICEVOX', e.message)).unref()
+}
+voicevoxUp()
