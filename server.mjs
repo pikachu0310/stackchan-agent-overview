@@ -218,7 +218,6 @@ async function transcribeLocal(pcm) { // voicemode の Whisper（127.0.0.1:2022�
   const form = new FormData()
   form.set('file', wav(pcm), 'speech.wav')
   form.set('language', 'ja'); form.set('response_format', 'verbose_json'); form.set('temperature', '0')
-  form.set('prompt', 'スタックちゃん、') // 名前を聞き取りやすくする
   for (let attempt = 0; ; attempt++) {
     try {
       const r = await fetch('http://127.0.0.1:2022/v1/audio/transcriptions', { method: 'POST', body: form, signal: AbortSignal.timeout(30_000) })
