@@ -48,9 +48,9 @@ CONFIG_OTA_URL="http://stackchan-agent.local:8003/xiaozhi/ota/"
 
 ## 本人の方を向く
 
-サーバーがときどき（起きている間は 4 秒ごと、ひと休み中は 20 秒ごと、顔が見えない間は 2 分ごと）本体のカメラで黙って 1 枚撮り（`self.camera.glance`、`firmware/glance.patch`。シャッター音も画面表示もない）、`face.py` で顔を探して首を向ける。呼ばれたのに顔が見えない（暗い）ときは、最後に顔が見えた向き（`data/face.json`）を向く。カメラの画角と左右は、向き直したあとの写真で顔が真ん中に寄ったかを見て合わせ、`data/cam.json` に残す。
+サーバーがときどき（起きている間は 4 秒ごと、ひと休み中は 20 秒ごと、顔が見えない間は 2 分ごと）本体のカメラで黙って 1 枚撮り（`self.camera.glance`、`firmware/glance.patch`。シャッター音も画面表示もない）、`face.py` で顔を探して首を向ける。呼ばれたのに顔が見えないときは、最後に顔が見えた向き（`data/face.json`）、左、正面、右の順に首を振って探し、見つからなければ最後に顔が見えた向きに戻る。カメラの画角と左右は、向き直したあとの写真で顔が真ん中に寄ったかを見て合わせ、`data/cam.json` に残す。
 
-顔さがしには OpenCV の YuNet のモデル `models/face_detection_yunet_2023mar.onnx`（opencv_zoo）が要る。ないときは顔の方を向く動きだけ止まり、ほかは動く。暗い部屋では顔が見えない。
+顔さがしには OpenCV の YuNet のモデル `models/face_detection_yunet_2023mar.onnx`（github.com/opencv/opencv_zoo の models/face_detection_yunet/、232,589 バイト）が要る。`models/` はコミットしない。ないときは顔の方を向く動きだけ止まり、ほかは動く。暗い部屋では顔が見えない。
 
 ## ずっと聞くためのファームウェアの変更
 

@@ -510,16 +510,31 @@ async function faceUser(why) {
     if (!face) {
       lastMove = undefined
       faceMiss++
-      if (why !== '見回り') log('顔が見えない', why, `明るさ ${f.bright}`)
-      if (lastFace && why === '呼ばれた' && (Math.abs(now.yaw - lastFace.yaw) > 8 || Math.abs(now.pitch - lastFace.pitch) > 8)) {
-        await mcp(s, 'tools/call', { name: 'self.robot.set_head_angles', arguments: { yaw: lastFace.yaw, pitch: lastFace.pitch, speed: 250 } })
-        log('最後に顔が見えた方を向いた', lastFace)
+      if (why !== '呼ばれた') return
+      log('顔が見えない', why, `明るさ ${f.bright}`)
+      // 呼ばれたのに見えない。最後に顔が見えた向き、それから左・正面・右を見て探す
+      const tries = [lastFace && { yaw: lastFace.yaw, pitch: lastFace.pitch }, { yaw: -50, pitch: now.pitch }, { yaw: 0, pitch: now.pitch }, { yaw: 50, pitch: now.pitch }]
+        .filter(a => a && Math.abs(a.yaw - now.yaw) > 15)
+      for (const a of tries) {
+        if (dev !== s) return
+        await mcp(s, 'tools/call', { name: 'self.robot.set_head_angles', arguments: { ...a, speed: 300 } })
+        await delay(900)
+        const p2 = await takePhoto(GLANCE)
+        if (!p2 || dev !== s) return
+        const f2 = await detect(fileURLToPath(new URL(p2.path, import.meta.url)))
+        if (f2.faces?.[0]) return aim(s, a, f2, f2.faces[0], '探して見つけた')
       }
+      if (lastFace) await mcp(s, 'tools/call', { name: 'self.robot.set_head_angles', arguments: { yaw: lastFace.yaw, pitch: lastFace.pitch, speed: 250 } })
+      log('探しても顔が見えない', lastFace ? '最後に顔が見えた方を向いた' : '')
       return
     }
+    await aim(s, now, f, face, why)
+  } catch (e) { log('顔の方を向く', e.message) } finally { facing = false }
+}
+async function aim(s, now, f, face, why) { // 写真の顔の位置から、顔が真ん中に来る首の角度を出して向く
     faceMiss = 0
     const dx = face[0] / f.w - 0.5, dy = face[1] / f.h - 0.5
-    tune(dx, now)
+    if (why === '見回り' || why === '呼ばれた') tune(dx, now)
     const yaw = Math.round(Math.max(-90, Math.min(90, now.yaw + CAM.xSign * dx * CAM.hfov)))
     const pitch = Math.round(Math.max(0, Math.min(80, now.pitch + CAM.ySign * dy * CAM.vfov)))
     lastFace = { yaw, pitch, at: stamp() }
@@ -528,7 +543,6 @@ async function faceUser(why) {
     await mcp(s, 'tools/call', { name: 'self.robot.set_head_angles', arguments: { yaw, pitch, speed: why === '見回り' ? 150 : 250 } })
     lastMove = { t: Date.now(), dx, from: now.yaw, to: yaw }
     if (why !== '見回り') log('顔の方を向いた', why, `${now.yaw},${now.pitch} → ${yaw},${pitch}`, `顔 ${face.join(',')} / ${f.w}x${f.h}`)
-  } catch (e) { log('顔の方を向く', e.message) } finally { facing = false }
 }
 
 function awake(s) { return Date.now() - s.lastActivity < AWAKE || !!turn || ttsOn || pending.length > 0 }

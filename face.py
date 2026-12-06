@@ -7,7 +7,8 @@ import json
 import os
 import sys
 
-import cv2
+os.environ.setdefault('OPENCV_LOG_LEVEL', 'ERROR')  # 起動のたびの警告を出さない
+import cv2  # noqa: E402
 
 MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'models', 'face_detection_yunet_2023mar.onnx')
 det = cv2.FaceDetectorYN.create(MODEL, '', (320, 320), 0.6, 0.3, 50) if os.path.exists(MODEL) else None
