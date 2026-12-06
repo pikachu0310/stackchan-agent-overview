@@ -455,13 +455,15 @@ mdns.on('message', (b, from) => {
     const qd = b.readUInt16BE(4)
     let o = 12
     for (let i = 0; i < qd; i++) {
-      const qStart = o, [name, next] = readName(b, o); o = next
+      const [name, next] = readName(b, o); o = next
       const type = b.readUInt16BE(o), cls = b.readUInt16BE(o + 2); o += 4
       if (name.toLowerCase() !== NAME || (type !== 1 && type !== 255)) continue
       const ip = lanFor(from.address)
       const rr = Buffer.concat([label(NAME), Buffer.from([0, 1, 0x80, 1, 0, 0, 0, 120, 0, 4]), Buffer.from(ip.split('.').map(Number))])
       if (from.port !== 5353 || cls & 0x8000) {
-        // 本体（lwIP）は 5353 以外の口から聞き、同じ ID・質問1つを含む返事だけを受け取る。送り主へ直接返す
+        // 本体（lwIP）は 5353 以外の口から聞き、同じ ID・質問1つ・クラスがちょうど IN（キャッシュ消去の印なし）の返事だけを受け取る
+        // （esp-idf lwip dns.c の dns_recv）。送り主へ直接返す
+        rr[rr.length - 12] = 0; rr[rr.length - 7] = 10 // クラス 0x0001、TTL 10 秒（RFC 6762 6.7）
         const head = Buffer.from([b[0], b[1], 0x84, 0, 0, 1, 0, 1, 0, 0, 0, 0])
         const question = Buffer.concat([label(NAME), Buffer.from([0, type, 0, 1])])
         mdns.send(Buffer.concat([head, question, rr]), from.port, from.address)
