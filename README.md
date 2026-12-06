@@ -28,9 +28,19 @@ CONFIG_OTA_URL="http://stackchan-agent.local:8003/xiaozhi/ota/"
 
 サーバーが自分で mDNS に `stackchan-agent.local` を答えるので、PC の IP が変わっても本体はたどり着く。WebSocket の行き先は OTA の返事で、本体が問い合わせてきた口の IP を返す。
 
+### ケーブルなしで更新する（Wi-Fi）
+
+1. `firmware/CMakeLists.txt` の `PROJECT_VER` を今より上げてビルドする（本体は今より新しい版しか受け取らない）
+2. `build/stack-chan.bin` を `data/firmware/stackchan-<版>.bin`（例 `stackchan-1.6.4.bin`）に置く
+3. 本体を再起動する（電源ボタン）。起動時の問い合わせ（`/xiaozhi/ota/`）に新しい版を返し、本体が `/firmware/…` から取って書き換える（3.7MB で約 15 秒）。再起動せずに更新するなら、PC から `curl -X POST http://127.0.0.1:8003/tool -H "Content-Type: application/json" -d '{"name":"self.upgrade_firmware","arguments":{"url":"http://<PC の IP>:8003/firmware/stackchan-<版>.bin"}}'`
+
+書き換えたあと本体が 20 秒動けなければ、本体は前の版に戻る。うまくいかないときは USB で書き込む。`sdkconfig` の Wi-Fi のバッファの数は変えない（PSRAM に置く設定にしたら、起動のときにサーバーを探す前で止まった）。
+
+ケーブルなしだと、本体は 30 分さわられないと電源を切る（`firmware/main/hal/board/hal_bridge.h` の `idleShutdownTimeSeconds`。公式は 10 分。USB につないでいる間は切れない）。Setup の電源の設定から変えられる。
+
 ## 話しかけ方
 
-1. 電源を入れると AI Agent で始まる（`firmware/boot-agent.patch` で初期値を変えた。本体の Setup → AI Agent →「Start AI Agent on boot」で切り替えられる）
+1. 電源を入れると AI Agent で始まる（`firmware/stackchan-firmware.patch` で初期値を変えた。本体の Setup → AI Agent →「Start AI Agent on boot」で切り替えられる）
 2. 本体は自分で通話を開き、ずっと聞いている。「スタックちゃん、〜」と名前を入れて話しかけると返事をする
 3. 返事のあと 30 秒は名前なしで続けて話せる。30 秒黙ると「ひと休み」に戻り、また名前を呼ばれるまで聞き流す
 
@@ -48,9 +58,17 @@ CONFIG_OTA_URL="http://stackchan-agent.local:8003/xiaozhi/ota/"
 
 ## 本人の方を向く
 
-サーバーがときどき（起きている間は 4 秒ごと、ひと休み中は 20 秒ごと、顔が見えない間は 2 分ごと）本体のカメラで黙って 1 枚撮り（`self.camera.glance`、`firmware/glance.patch`。シャッター音も画面表示もない）、`face.py` で顔を探して首を向ける。呼ばれたのに顔が見えないときは、最後に顔が見えた向き（`data/face.json`）、左、正面、右の順に首を振って探し、見つからなければ最後に顔が見えた向きに戻る。カメラの画角と左右は、向き直したあとの写真で顔が真ん中に寄ったかを見て合わせ、`data/cam.json` に残す。
+サーバーがときどき本体のカメラで黙って 1 枚撮り（`self.camera.glance`。シャッター音も画面表示もない）、`face.py` で顔を探して首を向ける。顔が見えている間は、起きていれば 3 秒・ひと休み中は 8 秒ごとに確かめて向き直す。顔が見えなくなったら 8〜15 秒ごとに、ゆっくり見回す・ぴょこっと上を向く・きょろきょろする・最後に顔が見えた方へ戻る、のどれかをしてから撮って探す。しばらくぶりに顔を見つけると、少しのあいだ嬉しい顔をする。暗い部屋（寝ている）では動かず、1 分ごとに見るだけにする。話している・しゃべっている間は撮らない（撮ると本体の手が回らず、声が途切れる）。名前を呼ばれたときは「はーい」を言い終えてから向く。
+
+本体のカメラは 1 枚ぶんしか溜めないので、前は「前に撮ったときの写真」を見て首を向けていた。`self.camera.glance` は撮るたびに溜まっていた 1 枚を捨てて新しく撮り、JPEG にして道具の返事に入れ、今の WebSocket で返す（1.6.5 から。前は写真ごとに `/vision` へ新しい HTTP の通信を開いていて、本体の内部 RAM が足りなくなり、送信が止まって WebSocket が壊れ、つなぎ直しになることがあった）。本体の気ままな首振り（待機中）は、サーバーが首を動かしたあと 30 秒は止まる。呼ばれたのに顔が見えないときは、最後に顔が見えた向き（`data/face.json`）、左、正面、右の順に首を振って探し、見つからなければ最後に顔が見えた向きに戻る。カメラの画角と左右は、向き直したあとの写真で顔が真ん中に寄ったかを見て合わせ、`data/cam.json` に残す。
 
 顔さがしには OpenCV の YuNet のモデル `models/face_detection_yunet_2023mar.onnx`（github.com/opencv/opencv_zoo の models/face_detection_yunet/、232,589 バイト）が要る。`models/` はコミットしない。ないときは顔の方を向く動きだけ止まり、ほかは動く。暗い部屋では顔が見えない。
+
+## 声
+
+VOICEVOX の音を 24kHz に落とし、Opus（48kbps、60ms ごと）で本体へ送る。本体は読み上げの開始（tts start）を受けてから声を受け付けるので、開始のあと 250ms 待って送り始める（前は言い始めが切れた）。文と文の間は待たずに続けて送り、本体の受け皿（20 コマ）を切らさない。読み上げの終わり（tts stop）は、送った声が鳴り終わってから送る（本体は stop で残りを捨てる）。大きさは最大 0.8 にそろえる（前の 0.9 と音量 90 で、スピーカーが割れていた）。
+
+本体側（`firmware/stackchan-firmware.patch`）: しゃべっている間に首を動かす処理が描画の鍵を持ったまま 100ms 待っていたのを、待ってから鍵を取るようにした。首のサーボは、遅れた分だけ進める（前は遅れると首がカクカク遅くなった）。
 
 ## ずっと聞くためのファームウェアの変更
 
@@ -58,7 +76,7 @@ CONFIG_OTA_URL="http://stackchan-agent.local:8003/xiaozhi/ota/"
 
 いまはタップで通話を止めても 5 秒で開き直すので、黙らせる手段はない。
 
-ほかに公式 repo（m5stack/StackChan の `firmware/`）へ当てる変更: `firmware/glance.patch`（黙って撮る道具 `self.camera.glance`）、`firmware/boot-agent.patch`（電源を入れたら AI Agent で始める）。
+ほかに公式 repo（m5stack/StackChan）へ当てる変更は `firmware/stackchan-firmware.patch`（repo の `firmware/` で `git apply`）: 黙って撮る道具 `self.camera.glance`、電源を入れたら AI Agent で始める、サーバーが首を動かしたら気ままな首振りを 30 秒止める、首の動きと声の途切れの修正、電池で 30 分さわられないと電源を切る、版 1.6.5。
 
 ## ためす
 

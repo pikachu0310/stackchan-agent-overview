@@ -4,7 +4,7 @@
 import http from 'node:http'
 import { spawn } from 'node:child_process'
 import dgram from 'node:dgram'
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
 import { networkInterfaces } from 'node:os'
@@ -170,8 +170,8 @@ function endUtterance(s) {
     send(s, { type: 'stt', text })
     // 名前を呼ばれたら、考える前にすぐ返す（遠くや寝床からでも、聞こえたと分かるように。12/7 本人「寝る直前とかに遠くで話しかけた時とかの体験をよくしたい」）
     const nameOnly = NAME_RE.test(text) && !text.replace(NAME_RE_ALL, '').replace(/[\s\p{P}ー〜~]/gu, '')
-    if (nameOnly) { if (!turn && !pending.length) { ack('はーい'); note('スタックちゃん', 'はーい') }; faceUser('呼ばれた'); return }
-    if (asleep) { ack(); faceUser('呼ばれた') }
+    if (nameOnly) { if (!turn && !pending.length) { ack('はーい'); note('スタックちゃん', 'はーい') }; afterVoice(() => faceUser('呼ばれた')); return }
+    if (asleep) { ack(); afterVoice(() => faceUser('呼ばれた')) }
     heard(text)
   })
   order.catch(e => log(e))
@@ -326,7 +326,7 @@ function finish() {
   }
   log('答えた', JSON.stringify(answer))
   note('スタックちゃん', answer)
-  speaking = speaking.then(() => { if (t.voice === epoch) endTts() })
+  speaking = speaking.then(drained).then(() => { if (t.voice === epoch) endTts() })
   if (memo) {
     appendFileSync('data/requests.md', `- ${stamp()} 「${t.q}」→ ${memo}\n`)
     log('改善メモ', memo)
@@ -368,9 +368,16 @@ function wake() {
 
 // ---- 話す ----
 let epoch = 0, speaking = Promise.resolve(), ttsOn = false, speakingNow = false
-function hush() { epoch++; if (ttsOn && dev) endTts() }
+function hush() { epoch++; playEnd = 0; if (ttsOn && dev) endTts() }
 function endTts() { ttsOn = false; speakingNow = false; if (dev) { send(dev, { type: 'tts', state: 'stop' }); dev.lastActivity = Date.now() } }
 let encoder = new OpusScript(OUT_RATE, 1, OpusScript.Application.AUDIO)
+encoder.setBitrate(48000) // ふだんの約 27kbps だと、ずんだもんの声がざらつく（12/7 本人「ノイズがかかったような感じ」）
+// 音は1本の時間の流れに乗せて送る。文と文の間で本体の手持ちを空にしない（空になると途切れる）。
+// playEnd は本体が今ある音を鳴らし終える見込みの時刻。読み上げを終える合図（tts stop）は、鳴らし終えてから送る
+let playEnd = 0
+const drained = async () => { const t = playEnd - Date.now(); if (t > 0) await delay(t) }
+// 声を鳴らし終えてからする（鳴らしている間に撮ったり首を動かしたりすると、本体の手が回らず音が途切れる）
+const afterVoice = fn => { speaking.then(drained).then(fn) }
 function speak(text, at) {
   if (at !== epoch) return
   const post = async (path, body) => {
@@ -391,19 +398,27 @@ function play(audio, text, at) { // 24kHz の PCM を 60ms ずつ Opus にして
     const pcm = await audio
     const s = dev
     if (at !== epoch || !s) return
-    if (!ttsOn) { ttsOn = speakingNow = true; send(s, { type: 'tts', state: 'start' }); resetEar(s) }
+    if (!ttsOn) {
+      ttsOn = speakingNow = true
+      send(s, { type: 'tts', state: 'start' })
+      resetEar(s)
+      // 本体は「話す」に切り替わってから届いた音だけを鳴らし、切り替えのときに手持ちを捨てる。切り替わるのを待ってから送る
+      // （すぐ送ると、言い始めが欠ける）
+      await delay(250)
+      if (at !== epoch || dev !== s) return
+    }
     if (text) send(s, { type: 'tts', state: 'sentence_start', text })
-    const start = Date.now(), n = Math.ceil(pcm.length / 2 / FRAME)
+    if (playEnd < Date.now()) playEnd = Date.now()
+    const n = Math.ceil(pcm.length / 2 / FRAME)
     for (let i = 0; i < n; i++) {
       if (at !== epoch || dev !== s) return
       let f = pcm.subarray(i * FRAME * 2, (i + 1) * FRAME * 2)
       if (f.length < FRAME * 2) f = Buffer.concat([f, Buffer.alloc(FRAME * 2 - f.length)])
       if (s.ws.readyState === 1) s.ws.send(Buffer.from(encoder.encode(f, FRAME)))
-      const wait = start + (i - AHEAD) * 60 - Date.now()
+      playEnd += 60
+      const wait = playEnd - AHEAD * 60 - Date.now() // 本体の手持ちが AHEAD 枚を超えないように待つ
       if (wait > 0) await delay(wait)
     }
-    const tail = start + n * 60 - Date.now() // 本体が鳴らし終えるまで待つ
-    if (tail > 0) await delay(tail)
   }).catch(e => { log('話す', e.message); voicevoxUp() })
 }
 // 名前を呼ばれた合図。text があれば声で（「はーい」）、なければ短い音（ピコン）。鳴らし終えたらすぐ聞く側に戻る
@@ -419,13 +434,14 @@ function ack(text) {
   if (dev) send(dev, { type: 'llm', emotion: 'happy', text: '' })
   if (text) speak(text, at)
   else play(Promise.resolve(CHIME), '', at)
-  speaking = speaking.then(() => { if (at === epoch && ttsOn && !turn?.spoke) endTts() })
+  speaking = speaking.then(drained).then(() => { if (at === epoch && ttsOn && !turn?.spoke) endTts() })
 }
-// 文ごとに音の大きさをそろえる（いちばん大きいところを 0.9 に）。小さなスピーカーでも小声の文が埋もれないように
+// 文ごとに音の大きさをそろえる（いちばん大きいところを 0.8 に）。小さなスピーカーでも小声の文が埋もれないように。
+// 0.9 まで上げると、音量 90 の本体のスピーカーで割れて、ざらついて聞こえる
 function loudness(pcm) {
   let peak = 1
   for (let i = 0; i + 1 < pcm.length; i += 2) peak = Math.max(peak, Math.abs(pcm.readInt16LE(i)))
-  const gain = Math.min(3, 0.9 * 32767 / peak)
+  const gain = Math.min(2.5, 0.8 * 32767 / peak)
   if (gain <= 1.05) return pcm
   const out = Buffer.alloc(pcm.length)
   for (let i = 0; i + 1 < pcm.length; i += 2) out.writeInt16LE(Math.round(pcm.readInt16LE(i) * gain), i)
@@ -439,14 +455,30 @@ function takePhoto(question) {
   const job = camera.then(async () => {
     if (!dev) throw new Error('本体がつながっていない')
     const got = new Promise(ok => { photoWaiter = ok; setTimeout(() => ok(null), 15_000) })
-    // 顔を見るだけなら、音も画面表示もない glance（firmware/glance.patch）で撮る
-    await mcp(dev, 'tools/call', { name: question === GLANCE ? 'self.camera.glance' : 'self.camera.take_photo', arguments: { question } })
+    // 顔を見るだけなら、音も画面表示もない glance（firmware/stackchan-firmware.patch）で撮る。
+    // glance は写真を返事の中に入れて今の WebSocket で返す（1.6.5 から）。take_photo と古い本体は /vision へ送ってくる
+    const r = await mcp(dev, 'tools/call', { name: question === GLANCE ? 'self.camera.glance' : 'self.camera.take_photo', arguments: { question } })
+    const img = imageOf(r)
+    if (img) {
+      photoWaiter = undefined
+      writeFileSync('data/glance.jpg', Buffer.from(img, 'base64'))
+      return { path: 'data/glance.jpg', image: img }
+    }
+    if (/"success":\s*false/.test(r?.content?.[0]?.text ?? '')) { photoWaiter = undefined; return null } // 撮れなかった（busy など）
     const p = await got
     photoWaiter = undefined
     return p
   })
   camera = job.catch(() => {})
   return job
+}
+// MCP の返事に入っている写真（base64）を取り出す。xiaozhi は {type:'image', image:'{"type":"image","mimeType":…,"data":…}'} の形で返す
+function imageOf(r) {
+  for (const c of r?.content ?? []) {
+    if (c.type !== 'image') continue
+    if (c.data) return c.data
+    try { const d = JSON.parse(c.image).data; if (d) return d } catch {}
+  }
 }
 // 顔さがし（face.py を起動したままにして、1枚ずつ渡す）
 let faceProc, faceWait = []
@@ -492,57 +524,89 @@ function tune(dx, now) { // 前に向き直したぶんと、そのあとの顔�
   }
   writeFileSync(CAM_FILE, JSON.stringify(CAM))
 }
-const FACE_FILE = 'data/face.json' // 最後に顔が見えた首の角度（暗くて見えないときはそこを向く）
-let lastFace = existsSync(FACE_FILE) ? JSON.parse(readFileSync(FACE_FILE, 'utf8')) : null, facing = false, faceMiss = 0, faceOff = '', faceFails = 0
+const FACE_FILE = 'data/face.json' // 最後に顔が見えた首の角度（見えないときは、そこへ戻ってくる）
+let lastFace = existsSync(FACE_FILE) ? JSON.parse(readFileSync(FACE_FILE, 'utf8')) : null, facing = false, faceMiss = 0, faceOff = '', faceFails = 0, lastBright = 128
+const move = (s, a) => mcp(s, 'tools/call', { name: 'self.robot.set_head_angles', arguments: a })
+const rnd = (a, b) => Math.round(a + Math.random() * (b - a))
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v))
+// 顔が見えないときの、可愛い動き。見回すついでに顔を探す（動いたあとに撮る）
+async function fidget(s, now) {
+  const home = lastFace ?? { yaw: 0, pitch: 20 }, r = Math.random()
+  if (r < 0.45) await move(s, { yaw: clamp(home.yaw + rnd(-40, 40), -70, 70), pitch: rnd(8, 35), speed: rnd(110, 170) }) // ゆっくり見回す
+  else if (r < 0.65) { await move(s, { pitch: clamp(now.pitch + 10, 0, 80), speed: 450 }); await delay(380); await move(s, { pitch: now.pitch, speed: 320 }) } // ぴょこっと
+  else if (r < 0.85) { for (const d of [-14, 14]) { await move(s, { yaw: clamp(now.yaw + d, -80, 80), speed: 380 }); await delay(520) } await move(s, { yaw: now.yaw, speed: 260 }) } // きょろきょろ
+  else await move(s, { yaw: home.yaw, pitch: home.pitch, speed: 140 }) // 最後に顔が見えた方へ戻る
+  await delay(1300) // 止まってから撮る
+}
+async function glanceFaces(s) {
+  const p = await takePhoto(GLANCE)
+  if (!p) log('顔を見る写真が届かなかった')
+  if (!p || dev !== s) return null
+  const f = await detect(fileURLToPath(new URL(p.path, import.meta.url)))
+  if (f.error === 'nomodel') { faceOff = '顔さがしのモデル（models/face_detection_yunet_2023mar.onnx）がない'; log('顔の方を向くのを止めた', faceOff); return null }
+  if (f.error) { if (++faceFails >= 3) { faceOff = `顔さがしが続けて失敗した（${f.error}）`; log('顔の方を向くのを止めた', faceOff) } else log('顔さがし', f.error); return null }
+  faceFails = 0
+  lastBright = f.bright ?? lastBright
+  return f
+}
+const busy = s => ttsOn || !!turn || dev !== s // 声を出している・考えている間は首を動かさない（物音で s.utt が立つたびに止めると、いつまでも数えられない）
 async function faceUser(why) {
   if (facing || faceOff || !dev?.tools?.includes('self.camera.glance')) return
   facing = true
   const s = dev
   try {
-    const now = JSON.parse((await mcp(s, 'tools/call', { name: 'self.robot.get_head_angles', arguments: {} }))?.content?.[0]?.text ?? '{}')
-    const p = await takePhoto(GLANCE)
-    if (!p || dev !== s) return
-    const f = await detect(fileURLToPath(new URL(p.path, import.meta.url)))
-    if (f.error === 'nomodel') { faceOff = '顔さがしのモデル（models/face_detection_yunet_2023mar.onnx）がない'; return log('顔の方を向くのを止めた', faceOff) }
-    if (f.error) { if (++faceFails >= 3) { faceOff = `顔さがしが続けて失敗した（${f.error}）`; log('顔の方を向くのを止めた', faceOff) }; return log('顔さがし', f.error) }
-    faceFails = 0
+    const angles = async () => JSON.parse((await mcp(s, 'tools/call', { name: 'self.robot.get_head_angles', arguments: {} }))?.content?.[0]?.text ?? '{}')
+    let now = await angles()
+    if (why === 'きょろきょろ') { await fidget(s, now); if (busy(s)) return; now = await angles() }
+    const f = await glanceFaces(s)
+    if (!f || busy(s)) return
     const face = f.faces?.[0]
-    if (!face) {
-      lastMove = undefined
-      faceMiss++
-      if (why !== '呼ばれた') return
-      log('顔が見えない', why, `明るさ ${f.bright}`)
-      // 呼ばれたのに見えない。最後に顔が見えた向き、それから左・正面・右を見て探す
-      const tries = [lastFace && { yaw: lastFace.yaw, pitch: lastFace.pitch }, { yaw: -50, pitch: now.pitch }, { yaw: 0, pitch: now.pitch }, { yaw: 50, pitch: now.pitch }]
-        .filter(a => a && Math.abs(a.yaw - now.yaw) > 15)
-      for (const a of tries) {
-        if (dev !== s) return
-        await mcp(s, 'tools/call', { name: 'self.robot.set_head_angles', arguments: { ...a, speed: 300 } })
-        await delay(900)
-        const p2 = await takePhoto(GLANCE)
-        if (!p2 || dev !== s) return
-        const f2 = await detect(fileURLToPath(new URL(p2.path, import.meta.url)))
-        if (f2.faces?.[0]) return aim(s, a, f2, f2.faces[0], '探して見つけた')
-      }
-      if (lastFace) await mcp(s, 'tools/call', { name: 'self.robot.set_head_angles', arguments: { yaw: lastFace.yaw, pitch: lastFace.pitch, speed: 250 } })
-      log('探しても顔が見えない', lastFace ? '最後に顔が見えた方を向いた' : '')
-      return
+    if (face) {
+      if (faceMiss >= 3 && !turn && !ttsOn) { send(s, { type: 'llm', emotion: 'happy', text: '' }); setTimeout(() => { if (dev === s && !turn && !ttsOn) send(s, { type: 'llm', emotion: 'neutral', text: '' }) }, 2500) } // しばらくぶりに見つけた
+      return await aim(s, now, f, face, why)
     }
-    await aim(s, now, f, face, why)
+    lastMove = undefined
+    faceMiss++
+    if (why !== '呼ばれた') return
+    log('顔が見えない', why, `明るさ ${f.bright}`)
+    // 呼ばれたのに見えない。最後に顔が見えた向き、それから左・正面・右を見て探す
+    const tries = [lastFace && { yaw: lastFace.yaw, pitch: lastFace.pitch }, { yaw: -45, pitch: 20 }, { yaw: 0, pitch: 20 }, { yaw: 45, pitch: 20 }]
+      .filter(a => a && Math.abs(a.yaw - now.yaw) > 15)
+    for (const a of tries) {
+      if (busy(s)) return
+      await move(s, { ...a, speed: 300 })
+      await delay(1000)
+      const f2 = await glanceFaces(s)
+      if (!f2 || busy(s)) return
+      if (f2.faces?.[0]) return await aim(s, a, f2, f2.faces[0], '探して見つけた')
+    }
+    if (lastFace && !busy(s)) await move(s, { yaw: lastFace.yaw, pitch: lastFace.pitch, speed: 250 })
+    log('探しても顔が見えない', lastFace ? '最後に顔が見えた方を向いた' : '')
   } catch (e) { log('顔の方を向く', e.message) } finally { facing = false }
 }
 async function aim(s, now, f, face, why) { // 写真の顔の位置から、顔が真ん中に来る首の角度を出して向く
-    faceMiss = 0
-    const dx = face[0] / f.w - 0.5, dy = face[1] / f.h - 0.5
-    if (why === '見回り' || why === '呼ばれた') tune(dx, now)
-    const yaw = Math.round(Math.max(-90, Math.min(90, now.yaw + CAM.xSign * dx * CAM.hfov)))
-    const pitch = Math.round(Math.max(0, Math.min(80, now.pitch + CAM.ySign * dy * CAM.vfov)))
-    lastFace = { yaw, pitch, at: stamp() }
-    writeFileSync(FACE_FILE, JSON.stringify(lastFace))
-    if (Math.abs(yaw - now.yaw) < 4 && Math.abs(pitch - now.pitch) < 4) return
-    await mcp(s, 'tools/call', { name: 'self.robot.set_head_angles', arguments: { yaw, pitch, speed: why === '見回り' ? 150 : 250 } })
-    lastMove = { t: Date.now(), dx, from: now.yaw, to: yaw }
-    if (why !== '見回り') log('顔の方を向いた', why, `${now.yaw},${now.pitch} → ${yaw},${pitch}`, `顔 ${face.join(',')} / ${f.w}x${f.h}`)
+  faceMiss = 0
+  const dx = face[0] / f.w - 0.5, dy = face[1] / f.h - 0.5
+  if (why === '見回り' || why === '呼ばれた') tune(dx, now)
+  const yaw = Math.round(clamp(now.yaw + CAM.xSign * dx * CAM.hfov, -90, 90))
+  const pitch = Math.round(clamp(now.pitch + CAM.ySign * dy * CAM.vfov, 0, 80))
+  lastFace = { yaw, pitch, at: stamp() }
+  writeFileSync(FACE_FILE, JSON.stringify(lastFace))
+  if (Math.abs(yaw - now.yaw) < 4 && Math.abs(pitch - now.pitch) < 4) return
+  await move(s, { yaw, pitch, speed: why === '見回り' ? 160 : 250 })
+  lastMove = { t: Date.now(), dx, from: now.yaw, to: yaw }
+  if (why !== '見回り') log('顔の方を向いた', why, `${now.yaw},${now.pitch} → ${yaw},${pitch}`, `顔 ${face.join(',')} / ${f.w}x${f.h}`)
+}
+// 見回りの間合い。顔が見えている間は 起きていれば 3 秒・ひと休み中は 8 秒ごとに確かめて向き直す。
+// 見えないときは 8〜15 秒ごとに可愛く動いて探す。暗い（寝ている）ときは動かず、1 分ごとに見るだけ
+let nextLook = 0
+function patrol(s, awakeNow) {
+  if (facing || faceOff || s.utt || ttsOn || turn || existsSync('data/face.pause') || Date.now() < nextLook) return // data/face.pause を置くと見回りを止める（調べるとき用）
+  const dark = lastBright < 45 // 明かりを消した部屋は 30 前後、点いていれば 100〜150
+  nextLook = Date.now() + (faceMiss === 0 ? (awakeNow ? 3000 : 8000) : dark ? 60_000 : rnd(8000, 15000))
+  const why = faceMiss >= 2 && !dark ? 'きょろきょろ' : '見回り'
+  if (existsSync('data/face.debug')) log('見回り', why, `見えない回数 ${faceMiss}`, `明るさ ${lastBright}`) // data/face.debug を置くと見回りを全部ログに出す（調べるとき用）
+  faceUser(why)
 }
 
 function awake(s) { return Date.now() - s.lastActivity < AWAKE || !!turn || ttsOn || pending.length > 0 }
@@ -555,10 +619,8 @@ setInterval(() => {
   if (s.wasAwake && !now) { log('ひと休み（名前を呼ばれるまで聞き流す）'); send(s, { type: 'llm', emotion: 'neutral', text: '' }) }
   s.wasAwake = now
   if (++tick % 60 === 0) send(s, { type: 'tts', state: 'keepalive' }) // 本体は知らない state を無視する
-  // 本人の方を向き続ける（12/7 本人「常に自分の方を向いてほしい」）。話している・しゃべっている間は撮らない。
-  // 起きている間は 4 秒ごと、ひと休み中は 20 秒ごと。しばらく顔が見えない（いない・暗い）ときは 2 分ごと
-  const every = now ? 4 : faceMiss > 3 ? 120 : 20
-  if (tick % every === 0 && !s.utt && !ttsOn) faceUser('見回り')
+  // 本人の方を向き続ける（12/7 本人「常に自分の方を向いてほしい」）。話している・しゃべっている間は撮らない
+  patrol(s, now)
   ring(s)
 }, 1000)
 
@@ -579,7 +641,7 @@ function ring(s) {
   send(s, { type: 'llm', emotion: 'happy', text: '' })
   s.lastActivity = Date.now() // 名前なしで返事できるように起きておく
   speak(due.message, epoch)
-  speaking = speaking.then(() => { if (!turn?.spoke) endTts() })
+  speaking = speaking.then(drained).then(() => { if (!turn?.spoke) endTts() })
 }
 function heardSomeone() { // 鳴っている目覚ましは、本人が何か言ったら止める
   const before = alarms.length
@@ -590,6 +652,16 @@ function heardSomeone() { // 鳴っている目覚ましは、本人が何か言
 // ---- HTTP（OTA・写真・道具） ----
 const body = req => new Promise((ok, ng) => { const c = []; req.on('data', d => c.push(d)).on('end', () => ok(Buffer.concat(c))).on('error', ng) })
 const json = (res, code, o) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)) }
+// ケーブルなしの本体の更新。data/firmware/ に stackchan-<版>.bin を置くと、本体が起動したとき（または self.upgrade_firmware で）
+// 今より新しい版があればそれを取りに来て書き換える。書き換えたあと 20 秒動けなければ、本体は前の版に戻る
+const FW_DIR = 'data/firmware'
+const verNum = v => String(v).split('.').map(n => parseInt(n, 10) || 0)
+const newer = (a, b) => { const x = verNum(a), y = verNum(b); for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) > (y[i] ?? 0); return false }
+function latestFirmware() {
+  if (!existsSync(FW_DIR)) return null
+  const all = readdirSync(FW_DIR).map(f => /^stackchan-(\d+(?:\.\d+)*)\.bin$/.exec(f)).filter(Boolean)
+  return all.reduce((best, m) => (!best || newer(m[1], best.version) ? { version: m[1], file: m[0] } : best), null)
+}
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://x')
@@ -600,11 +672,21 @@ const server = http.createServer(async (req, res) => {
       const version = info.application?.version ?? req.headers['ota-version'] ?? '0.0.0'
       log('OTA の問い合わせ', req.socket.remoteAddress, req.headers['device-id'] ?? '', version)
       const here = req.socket.localAddress?.replace(/^::ffff:/, '') || HOST // 本体が届いた PC の住所をそのまま返す
+      const fw = latestFirmware()
+      const update = fw && newer(fw.version, version)
+      if (update) log('本体の更新を渡す', `${version} → ${fw.version}`)
       return json(res, 200, {
         server_time: { timestamp: Date.now(), timezone_offset: 540 },
-        firmware: { version, url: '' },
+        firmware: update ? { version: fw.version, url: `http://${here}:${PORT}/firmware/${fw.file}` } : { version, url: '' },
         websocket: { url: `ws://${here}:${PORT}/xiaozhi/v1/`, token: TOKEN, version: 1 },
       })
+    }
+    if (url.pathname.startsWith('/firmware/')) {
+      const file = /^\/firmware\/(stackchan-\d+(?:\.\d+)*\.bin)$/.exec(url.pathname)?.[1]
+      if (!file || !existsSync(`${FW_DIR}/${file}`)) return json(res, 404, { error: 'no firmware' })
+      log('本体が更新を取りに来た', file)
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': statSync(`${FW_DIR}/${file}`).size })
+      return createReadStream(`${FW_DIR}/${file}`).pipe(res)
     }
     if (url.pathname === '/vision' && req.method === 'POST') {
       if (req.headers.authorization !== `Bearer ${TOKEN}`) return json(res, 401, { success: false })
@@ -634,6 +716,14 @@ const server = http.createServer(async (req, res) => {
         writeFileSync(VOICE_FILE, JSON.stringify(voice))
         log('声を変えた', voice)
         return json(res, 200, { result: `速さ ${voice.speed}、話者 ${voice.speaker} にした` })
+      }
+      if (name === 'say') { // ためし用: 本体に読み上げさせる（node から POST /tool {"name":"say","arguments":{"text":"…"}}）
+        if (!dev) return json(res, 409, { error: '本体がつながっていない' })
+        const at = epoch
+        speak(String(args.text ?? 'テストなのだ'), at)
+        speaking = speaking.then(drained).then(() => { if (at === epoch && ttsOn && !turn) endTts() })
+        await speaking
+        return json(res, 200, { result: '読み上げた' })
       }
       if (name === 'alarm') { // 目覚まし（サーバー側で持つ。本体がつながっていなくても入れられる）
         if (args.cancel) { alarms = alarms.filter(a => !a.at.includes(args.cancel) &&!a.message.includes(args.cancel)); saveAlarms() }
