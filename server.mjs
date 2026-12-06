@@ -102,7 +102,7 @@ async function onJson(s, m) {
 
 // ---- 聞く ----
 // 本体のマイクは 16kHz・60ms の Opus。20ms ごとに音量を見て、話し始めと話し終わり（0.7秒の無音）を決める
-const LOUD = +(process.env.STACKCHAN_LOUD ?? 300), END_QUIET = 35, PREROLL = 15
+const LOUD = +(process.env.STACKCHAN_LOUD ?? 350) // 部屋の物音は 300〜330、本人の声は 560〜1700（12/7 実測）, END_QUIET = 35, PREROLL = 15
 function resetEar(s) { s.pre = []; s.utt = null; s.live = undefined }
 function hear(s, data) {
   if (!s.listening || speakingNow) return
@@ -124,7 +124,7 @@ function frame(s, b) {
   u.peak = Math.max(u.peak, rms)
   s.live?.hear(b)
   if (loud) {
-    u.voiced++; u.quiet = 0; s.lastActivity = Date.now()
+    u.voiced++; u.quiet = 0
     if (u.voiced === 8 && !s.live) { s.live = cloud() ? gemini() : undefined; if (s.live) u.chunks.forEach(c => s.live.hear(c)) }
   } else if (++u.quiet >= END_QUIET) endUtterance(s)
   if (u.chunks.length >= 28 * 50) endUtterance(s)
@@ -134,6 +134,7 @@ function endUtterance(s) {
   resetEar(s)
   if (!u) return
   if (u.voiced < 10) { log('物音として捨てた', `voiced=${u.voiced} peak=${Math.round(u.peak)}`); live?.end().catch(() => {}); return }
+  s.lastActivity = Date.now() // 物音では通話を延ばさない
   const audio = Buffer.concat(u.chunks)
   if (live) spend(audio.length / 32000)
   const order = ears = ears.then(async () => {
