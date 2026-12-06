@@ -36,8 +36,10 @@ ws.on('open', async () => {
   ws.send(JSON.stringify({ type: 'hello', version: 1, features: { mcp: true }, transport: 'websocket', audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } }))
   await delay(500)
   ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }))
+  const wait = +(process.env.WAIT ?? 0) // WAIT=35 で、黙って待ってから話す（名前で起きるかをためす）
+  if (wait) { console.log(at(), `${wait} 秒だまって待つ`); for (let i = 0; i < wait * 1000 / 60; i++) { ws.send(Buffer.from(enc.encode(Buffer.alloc(1920), 960))); await delay(60) } }
   for (let o = 0; o + 1920 <= pcm.length; o += 1920) { ws.send(Buffer.from(enc.encode(pcm.subarray(o, o + 1920), 960))); await delay(60) }
   console.log(at(), '話し終えた')
 })
 ws.on('close', () => process.exit(0))
-setTimeout(() => { console.log('時間切れ'); process.exit(1) }, 90_000)
+setTimeout(() => { console.log('時間切れ'); process.exit(1) }, 90_000 + (+(process.env.WAIT ?? 0)) * 1000)

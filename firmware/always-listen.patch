@@ -1,0 +1,41 @@
+--- a/main/application.h
++++ b/main/application.h
+@@ -152,6 +152,9 @@
+     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
+     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+     int clock_ticks_ = 0;
++    // stackchan-agent: 待機が続いたら自分で通話を開く（ずっと聞いている）。失敗が続くと間を延ばす
++    int idle_seconds_ = 0;
++    int auto_listen_delay_ = 5;
+     TaskHandle_t activation_task_handle_ = nullptr;
+ 
+ 
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -275,6 +275,18 @@
+         if (bits & MAIN_EVENT_CLOCK_TICK) {
+             clock_ticks_++;
+ 
++            // stackchan-agent: 待機（Idle）が続いたら自分で通話を開き、ずっと聞いている状態に戻す。
++            // 会話の始まりはサーバーが「スタックちゃん」と呼ばれたかで決める。つながらなければ 5 秒→最大 300 秒の間をあけて試す
++            if (GetDeviceState() == kDeviceStateIdle && protocol_) {
++                if (++idle_seconds_ >= auto_listen_delay_) {
++                    idle_seconds_ = 0;
++                    auto_listen_delay_ = std::min(auto_listen_delay_ * 2, 300);
++                    ESP_LOGI(TAG, "Auto listen (next retry in %d s)", auto_listen_delay_);
++                    ToggleChatState();
++                }
++            } else {
++                idle_seconds_ = 0;
++            }
+             auto display = Board::GetInstance().GetDisplay();
+             display->UpdateStatusBar();
+ 
+@@ -565,6 +577,7 @@
+ 
+     protocol_->OnAudioChannelOpened([this, codec, &board]() {
+         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
++        auto_listen_delay_ = 5;  // stackchan-agent: つながったら次の自動の聞き直しは 5 秒後から
+         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
+             ESP_LOGW(TAG,
+                      "Server sample rate %d does not match device output sample rate %d, "

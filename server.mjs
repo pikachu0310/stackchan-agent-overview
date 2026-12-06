@@ -29,7 +29,10 @@ const OUT_RATE = 24000, FRAME = OUT_RATE * 60 / 1000 // 本体へ送る音: 24kH
 const GEMINI = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${process.env.GEMINI_API_KEY}`
 const GEMINI_SEC = 15 * 3600, USED = 'C:/Users/pikac/agents/discord/voice/data/gemini.json' // 通話の Claude と同じ月の上限を分け合う
 const BOARD = 'C:/Users/pikac/agents/discord/board/board.ts'
-const IDLE = 20_000 // 話しかけられないまま、この間がたったら通話を閉じて待ち受けに戻す
+// 通話は閉じずにずっと聞く。最後のやり取りから AWAKE の間は何を話しても答える（Gemini で聞く）。
+// それを過ぎたら、この PC の Whisper で聞き流し、「スタックちゃん」と呼ばれたときだけ答える（音は PC の外に出ない）
+const AWAKE = 30_000
+const NAME_RE = /ス[タダパバ]ッ?[クフグプ]|[スズ].ッ?[クフグプ]ちゃん|すたっく|stack|ｽﾀｯｸ/i // 聞き違い（スパック・スタッフ・ズタックちゃん）も拾う
 const FRESH = 3600_000 // 1時間話さなかったら、次は新しい頭で始める
 const EMOTIONS = ['neutral', 'happy', 'laughing', 'angry', 'sad', 'crying', 'sleepy', 'doubtful']
 const PROMPT = `あなたは Claude。pikachu0310（本人）の部屋にいる小さなロボット「スタックちゃん」の体に入って、本人と声で話しています。返事はそのまま音声で読み上げられます。
@@ -97,7 +100,7 @@ async function onJson(s, m) {
   } else if (m.type === 'listen') {
     if (m.state === 'start') { s.listening = true; s.lastActivity = Date.now(); resetEar(s) }
     else if (m.state === 'stop') { s.listening = false; endUtterance(s) }
-    else if (m.state === 'detect') log('呼びかけ', m.text)
+    else if (m.state === 'detect') { log('呼びかけ', m.text); s.lastActivity = Date.now() }
   } else if (m.type === 'abort') {
     log('本体が止めた', m.reason ?? '')
     hush(); interrupt()
@@ -110,7 +113,8 @@ async function onJson(s, m) {
 // ---- 聞く ----
 // 本体のマイクは 16kHz・60ms の Opus。20ms ごとに音量を見て、話し始めと話し終わり（0.7秒の無音）を決める
 // LOUD: 部屋の物音は 300〜330、本人の声は 560〜1700（12/7 実測）
-const LOUD = +(process.env.STACKCHAN_LOUD ?? 350), END_QUIET = 35, PREROLL = 15
+// END_QUIET: 1 秒黙ったら話し終わり（0.7 秒では考えながら話すと文の途中で切れた。12/7）
+const LOUD = +(process.env.STACKCHAN_LOUD ?? 350), END_QUIET = 50, PREROLL = 15
 function resetEar(s) { s.pre = []; s.utt = null; s.live = undefined }
 function hear(s, data) {
   if (!s.listening || speakingNow) return
@@ -127,13 +131,14 @@ function frame(s, b) {
     if (!loud) return
     s.utt = { chunks: [...s.pre], voiced: 0, quiet: 0, peak: 0 }
     s.pre = []
+    s.utt.awake = awake(s)
   } else s.utt.chunks.push(b)
   const u = s.utt
   u.peak = Math.max(u.peak, rms)
   s.live?.hear(b)
   if (loud) {
     u.voiced++; u.quiet = 0
-    if (u.voiced === 8 && !s.live) { s.live = cloud() ? gemini() : undefined; if (s.live) u.chunks.forEach(c => s.live.hear(c)) }
+    if (u.voiced === 8 && !s.live && u.awake) { s.live = cloud() ? gemini() : undefined; if (s.live) u.chunks.forEach(c => s.live.hear(c)) }
   } else if (++u.quiet >= END_QUIET) endUtterance(s)
   if (u.chunks.length >= 28 * 50) endUtterance(s)
 }
@@ -142,12 +147,16 @@ function endUtterance(s) {
   resetEar(s)
   if (!u) return
   if (u.voiced < 10) { log('物音として捨てた', `voiced=${u.voiced} peak=${Math.round(u.peak)}`); live?.end().catch(() => {}); return }
-  s.lastActivity = Date.now() // 物音では通話を延ばさない
+  if (u.awake) s.lastActivity = Date.now() // 物音では起きている時間を延ばさない
   const audio = Buffer.concat(u.chunks)
   if (live) spend(audio.length / 32000)
   const order = ears = ears.then(async () => {
     let text = live ? await live.end().catch(e => { log('Google の聞き取り', e.message); return null }) : null
     if (text == null) text = await transcribeLocal(audio).catch(e => { log('この PC の聞き取りも失敗', e.message); return '' })
+    if (!u.awake && !awake(s)) {
+      if (!NAME_RE.test(text)) { if (text) log('聞き流した', JSON.stringify(text)); return }
+      s.lastActivity = Date.now()
+    }
     log('聞いた', JSON.stringify(text), `peak=${Math.round(u.peak)}`)
     if (text && dev === s) { send(s, { type: 'stt', text }); heard(text) }
   })
@@ -206,6 +215,7 @@ async function transcribeLocal(pcm) { // voicemode の Whisper（127.0.0.1:2022�
   const form = new FormData()
   form.set('file', wav(pcm), 'speech.wav')
   form.set('language', 'ja'); form.set('response_format', 'verbose_json'); form.set('temperature', '0')
+  form.set('prompt', 'スタックちゃん、') // 名前を聞き取りやすくする
   for (let attempt = 0; ; attempt++) {
     try {
       const r = await fetch('http://127.0.0.1:2022/v1/audio/transcriptions', { method: 'POST', body: form, signal: AbortSignal.timeout(30_000) })
@@ -223,8 +233,12 @@ async function transcribeLocal(pcm) { // voicemode の Whisper（127.0.0.1:2022�
 
 // ---- 考える ----
 let brain, turn, pending = [], lastTurn = 0
+const FILLER = /^[\s、。…ー~〜!?！？]*(?:えっと|えーと|ええと|えー|あの|あのー|うーん|んー|うん|まあ|なんか|そうだな|そうだね)[\s、。…ー~〜!?！？]*$/
+let fillerWait
 function heard(text) {
   pending.push(text)
+  clearTimeout(fillerWait)
+  if (FILLER.test(text) && !turn) { fillerWait = setTimeout(ask, 3000); return } // 「えっと」だけなら続きを待つ。3 秒続かなければ答える
   if (turn && !turn.spoke) { turn.cancelled = true; interrupt() } // 考えている途中で続きを話された。まとめて答え直す
   ask()
 }
@@ -342,15 +356,16 @@ function loudness(pcm) {
   return out
 }
 
-// 話しかけられないまま時間がたったら通話を閉じる（本体は待ち受けに戻る）
+function awake(s) { return Date.now() - s.lastActivity < AWAKE || !!turn || ttsOn || pending.length > 0 }
+// 起きている時間が過ぎたら、名前を呼ばれるまで聞き流す。本体は 120 秒なにも届かないと通話が切れたとみなすので、ときどき合図を送る
+let tick = 0
 setInterval(() => {
   const s = dev
-  if (s && !s.closing && s.listening && !turn && !ttsOn && !s.utt && !pending.length && Date.now() - s.lastActivity > IDLE) {
-    log('しばらく話がないので閉じる')
-    s.closing = true
-    s.ws.close()
-    setTimeout(() => s.ws.terminate(), 3000) // 本体は閉じる合図に応えないことがあるので、待ってから切る
-  }
+  if (!s) return
+  const now = awake(s)
+  if (s.wasAwake && !now) { log('ひと休み（名前を呼ばれるまで聞き流す）'); send(s, { type: 'llm', emotion: 'neutral', text: '' }) }
+  s.wasAwake = now
+  if (++tick % 60 === 0) send(s, { type: 'tts', state: 'keepalive' }) // 本体は知らない state を無視する
 }, 1000)
 
 // ---- HTTP（OTA・写真・道具） ----
