@@ -133,7 +133,7 @@ function endUtterance(s) {
   const u = s.utt, live = s.live
   resetEar(s)
   if (!u) return
-  if (u.voiced < 10) { live?.end().catch(() => {}); return } // 物音
+  if (u.voiced < 10) { log('物音として捨てた', `voiced=${u.voiced} peak=${Math.round(u.peak)}`); live?.end().catch(() => {}); return }
   const audio = Buffer.concat(u.chunks)
   if (live) spend(audio.length / 32000)
   const order = ears = ears.then(async () => {
@@ -325,9 +325,11 @@ function speak(text, at) {
 // 話しかけられないまま時間がたったら通話を閉じる（本体は待ち受けに戻る）
 setInterval(() => {
   const s = dev
-  if (s && s.listening && !turn && !ttsOn && !s.utt && !pending.length && Date.now() - s.lastActivity > IDLE) {
+  if (s && !s.closing && s.listening && !turn && !ttsOn && !s.utt && !pending.length && Date.now() - s.lastActivity > IDLE) {
     log('しばらく話がないので閉じる')
+    s.closing = true
     s.ws.close()
+    setTimeout(() => s.ws.terminate(), 3000) // 本体は閉じる合図に応えないことがあるので、待ってから切る
   }
 }, 1000)
 
