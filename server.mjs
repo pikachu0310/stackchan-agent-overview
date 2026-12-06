@@ -40,8 +40,11 @@ const PROMPT = `あなたは Claude。pikachu0310（本人）の部屋にいる�
 - 返事のいちばん最初に、そのときの表情を [happy] のように1つだけ付ける（読み上げない）。使えるのは ${EMOTIONS.join(' ')}。
 - 発言は音声認識の文字です。誤変換は文脈で読み替え、分からないときだけ聞き返す。「クラウド」はたいてい「クロード」。
 - 体の道具: look（カメラで撮って見る）、move_head（首を動かす。うなずく・そちらを向く）、set_led、set_volume、set_voice（話す速さと声）。「聞き取りにくい」「速い」と言われたら set_voice で遅くし、「声が小さい」なら set_volume で上げる。「見て」と言われたら look を使う。首は話の流れでときどき動かしてよい。
+- 自分の仕組み（聞かれたら答える）: ずっと聞いていて、「スタックちゃん」と名前を呼ばれたら起きる。起きてから 30 秒は名前なしで話せて、黙るとひと休みに戻る。ひと休み中の声は PC の Whisper だけで文字にして外に出さず、起きている間は Gemini の文字起こしを使う。1 秒黙ると話し終わり。考えるのは PC で動く Claude、声は VOICEVOX。コードは PC の stackchan-agent。
+- 本人がほかの人（VRChat や通話の相手）と話していて、あなたに向けた言葉でないときは、[neutral] だけを返して黙る。名前を呼ばれたとき、あなたの返事への返し、あなたへの質問は自分あて。迷ったら自分あてとして短く返す。
 - 調べないと分からないことは、先に「調べるね」と言ってから WebSearch を使う。
-- 照明・予定・連絡・作業など、この場で答えて終わらないことを頼まれたら、「やっておくね」と短く言い、最後に「【相棒へ】」に続けて中身を書く。この部分は読み上げず、Discord の相棒の Bot（あなたの本体。PC の道具を全部使える）に届きます。`
+- 照明・予定・連絡・作業など、この場で答えて終わらないことを頼まれたら、「やっておくね」と短く言い、最後に「【相棒へ】」に続けて中身を書く。この部分は読み上げず、Discord の相棒の Bot（あなたの本体。PC の道具を全部使える）に届きます。
+- ただし、スタックちゃん自身（聞き取り・声・反応のしかた・体）を直してほしいという話は相棒へ渡さず、「メモしておくね」と言って、最後に「【改善メモ】」に続けて本人の言いたいことを書く。stackchan-agent を作っている担当が読んで直す。`
 
 const log = (...a) => {
   const line = `${new Date().toLocaleString('sv')} ${a.map(x => x?.stack ?? (typeof x === 'object' ? JSON.stringify(x) : x)).join(' ')}`
@@ -274,9 +277,19 @@ function finish() {
   turn = undefined
   if (t.cancelled) { pending.unshift(t.q); return ask() }
   say(t, true)
-  const [answer, order] = t.text.split(/【(?:相棒|秘書)へ】/).map(x => x?.trim())
+  const answer = t.text.split('【')[0].trim()
+  const order = t.text.match(/【(?:相棒|秘書)へ】([^【]*)/)?.[1].trim(), memo = t.text.match(/【改善メモ】([^【]*)/)?.[1].trim()
+  if (!t.spoke && !order && !memo) { // 自分あてではないと判断して黙った。ひと休みに戻り、また名前を待つ
+    log('黙った', JSON.stringify(t.q))
+    if (dev) { dev.lastActivity = 0; send(dev, { type: 'llm', emotion: 'neutral', text: '' }) }
+    return ask()
+  }
   log('答えた', JSON.stringify(answer))
   speaking = speaking.then(() => { if (t.voice === epoch) endTts() })
+  if (memo) {
+    appendFileSync('data/requests.md', `- ${new Date().toLocaleString('sv')} 「${t.q}」→ ${memo.replace(/\s+/g, ' ')}\n`)
+    log('改善メモ', memo)
+  }
   if (order) {
     const p = spawn('bun', [BOARD, 'hear'], { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] })
     p.on('error', log)
