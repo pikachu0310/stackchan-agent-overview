@@ -150,7 +150,6 @@ function endUtterance(s) {
   resetEar(s)
   if (!u) return
   if (u.voiced < 10) { log('物音として捨てた', `voiced=${u.voiced} peak=${Math.round(u.peak)}`); live?.end().catch(() => {}); return }
-  if (u.awake) s.lastActivity = Date.now() // 物音では起きている時間を延ばさない
   const audio = Buffer.concat(u.chunks)
   if (live) spend(audio.length / 32000)
   const order = ears = ears.then(async () => {
@@ -159,7 +158,8 @@ function endUtterance(s) {
     if (!u.awake && !awake(s)) {
       if (!NAME_RE.test(text)) { if (text) log('聞き流した', JSON.stringify(text)); return }
       s.lastActivity = Date.now()
-    }
+    } else if (text) s.lastActivity = Date.now() // 言葉にならない音では起きている時間を延ばさない
+    if (!text) return
     log('聞いた', JSON.stringify(text), `peak=${Math.round(u.peak)}`)
     if (text && dev === s) { send(s, { type: 'stt', text }); heard(text) }
   })
