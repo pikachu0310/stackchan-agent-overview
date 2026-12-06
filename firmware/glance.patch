@@ -1,0 +1,35 @@
+diff --git a/main/hal/hal_mcp.cpp b/main/hal/hal_mcp.cpp
+index 0d73851..143a4a3 100644
+--- a/main/hal/hal_mcp.cpp
++++ b/main/hal/hal_mcp.cpp
+@@ -8,6 +8,8 @@
+ #include <mcp_server.h>
+ #include <stackchan/stackchan.h>
+ #include <apps/common/common.h>
++#include "board/hal_bridge.h"
++#include "board/stackchan_camera.h"
+ 
+ using namespace stackchan;
+ 
+@@ -146,4 +148,21 @@ void Hal::xiaozhi_mcp_init()
+                            tools::stop_reminder(id);
+                            return true;
+                        });
++
++    // stackchan-agent: 首を本人の方へ向けるための写真。take_photo と違い、シャッター音も画面のプレビューも出さない
++    mclog::tagInfo(_tag, "add camera.glance tool");
++    mcp_server.AddTool("self.camera.glance",
++                       "Silently capture one frame (no shutter sound, no preview) and upload it to the vision server. "
++                       "Used by the server to keep facing the user.",
++                       PropertyList({Property("question", kPropertyTypeString, std::string(""))}),
++                       [](const PropertyList& properties) -> ReturnValue {
++                           auto camera = hal_bridge::board_get_camera();
++                           if (!camera) return std::string("{\"success\":false,\"message\":\"no camera\"}");
++                           auto frame_lock = camera->TryLockFrame();
++                           if (!frame_lock.owns_lock()) return std::string("{\"success\":false,\"message\":\"busy\"}");
++                           if (!camera->StreamCaptures()) return std::string("{\"success\":false,\"message\":\"capture failed\"}");
++                           auto result = camera->Explain(properties["question"].value<std::string>());
++                           if (!result) return std::string("{\"success\":false,\"message\":\"upload failed\"}");
++                           return std::move(*result);
++                       });
+ }

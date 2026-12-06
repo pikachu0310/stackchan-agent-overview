@@ -4,7 +4,7 @@
 import http from 'node:http'
 import { spawn } from 'node:child_process'
 import dgram from 'node:dgram'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
 import { networkInterfaces } from 'node:os'
@@ -14,7 +14,7 @@ import { WebSocketServer } from 'ws'
 import OpusScript from 'opusscript'
 
 process.chdir(fileURLToPath(new URL('.', import.meta.url)))
-mkdirSync('data/photos', { recursive: true })
+mkdirSync('data/photos', { recursive: true }); mkdirSync('data/transcripts', { recursive: true })
 const PORT = +(process.env.STACKCHAN_PORT ?? 8003)
 const HOST = process.env.STACKCHAN_HOST ?? lanAddress()
 const TOKEN = existsSync('data/token.txt') ? readFileSync('data/token.txt', 'utf8').trim() : (() => { const t = randomBytes(24).toString('hex'); writeFileSync('data/token.txt', t); return t })()
@@ -28,23 +28,26 @@ const AHEAD = 12 // 本体へ先に送っておく音の枚数（60ms ずつ）�
 const OUT_RATE = 24000, FRAME = OUT_RATE * 60 / 1000 // 本体へ送る音: 24kHz・60ms ごとの Opus
 const GEMINI = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${process.env.GEMINI_API_KEY}`
 const GEMINI_SEC = 15 * 3600, USED = 'C:/Users/pikac/agents/discord/voice/data/gemini.json' // 通話の Claude と同じ月の上限を分け合う
-const BOARD = 'C:/Users/pikac/agents/discord/board/board.ts'
 // 通話は閉じずにずっと聞く。最後のやり取りから AWAKE の間は何を話しても答える（Gemini で聞く）。
 // それを過ぎたら、この PC の Whisper で聞き流し、「スタックちゃん」と呼ばれたときだけ答える（音は PC の外に出ない）
 const AWAKE = 30_000
 const NAME_RE = /ス[タダパバ]ッ?[クフグプ]|[スズ].ッ?[クフグプ]ちゃん|すたっく|stack|ｽﾀｯｸ/i // 聞き違い（スパック・スタッフ・ズタックちゃん）も拾う
-const FRESH = 3600_000 // 1時間話さなかったら、次は新しい頭で始める
+const NAME_RE_ALL = /(?:ス[タダパバ]ッ?[クフグプ]|すたっく|stack|ｽﾀｯｸ)(?:ちゃん|チャン)?|[スズ].ッ?[クフグプ](?:ちゃん|チャン)/gi // 名前だけの呼びかけを見分ける
+const BRAIN_MAX = 80_000 // 頭の文脈がこのトークン数を超えたら、記録を読ませた新しい頭に替える（忘れはしない。12/7 本人「それまでの会話を忘れるのは…消さないでほしい」）
 const EMOTIONS = ['neutral', 'happy', 'laughing', 'angry', 'sad', 'crying', 'sleepy', 'doubtful']
 const PROMPT = `あなたは Claude。pikachu0310（本人）の部屋にいる小さなロボット「スタックちゃん」の体に入って、本人と声で話しています。返事はそのまま音声で読み上げられます。
 - 話し言葉で、短く、結論から。ふだんは1〜3文。くわしく聞かれたら長くてよい。記号・箇条書き・URL・絵文字は使わない。
 - 返事のいちばん最初に、そのときの表情を [happy] のように1つだけ付ける（読み上げない）。使えるのは ${EMOTIONS.join(' ')}。
 - 発言は音声認識の文字です。誤変換は文脈で読み替え、分からないときだけ聞き返す。「クラウド」はたいてい「クロード」。
-- 体の道具: look（カメラで撮って見る）、move_head（首を動かす。うなずく・そちらを向く）、set_led、set_volume、set_voice（話す速さと声）。「聞き取りにくい」「速い」と言われたら set_voice で遅くし、「声が小さい」なら set_volume で上げる。「見て」と言われたら look を使う。首は話の流れでときどき動かしてよい。
-- 自分の仕組み（聞かれたら答える）: ずっと聞いていて、「スタックちゃん」と名前を呼ばれたら起きる。起きてから 30 秒は名前なしで話せて、黙るとひと休みに戻る。ひと休み中の声は PC の Whisper だけで文字にして外に出さず、起きている間は Gemini の文字起こしを使う。1 秒黙ると話し終わり。考えるのは PC で動く Claude、声は VOICEVOX。コードは PC の stackchan-agent。
+- 体の道具: look（カメラで撮って見る）、move_head（首を動かす。うなずく・そちらを向く）、set_led、set_volume、set_voice（話す速さと声）、recall（前の会話の記録を探す）、set_alarm（決めた時刻に声をかける）。「聞き取りにくい」「速い」と言われたら set_voice で遅くし、「声が小さい」なら set_volume で上げる。「見て」と言われたら look を使う。首は話の流れでときどき動かしてよい。
+- 夜（23時〜6時）や本人が眠そうなときは、とくに短く、やさしく。「何時に起こして」「何分後に教えて」は set_alarm で入れる。
+- 記憶: 聞いた言葉と返事は全部 PC の data/transcripts に日ごとに残っている。頭が新しくなっても、最初に最近の記録を読ませる。それより前のことや「前に何て言ってた？」は recall で探してから答える。
+- 本人の顔の向きは PC がカメラで見て、名前を呼ばれたときと話している間に自動で向く。自分で move_head を使うのは、うなずく・首をかしげる・指された方を見るとき。
+- 自分の仕組み（聞かれたら答える）: ずっと聞いていて、「スタックちゃん」と名前を呼ばれたら起きる。名前だけなら「はーい」と返し、続けて話すと前に短い音を鳴らす。起きてから 30 秒は名前なしで話せて、黙るとひと休みに戻る。ひと休み中の声は PC の Whisper だけで文字にして外に出さず、起きている間は Gemini の文字起こしを使う。1 秒黙ると話し終わり。考えるのは PC で動く Claude、声は VOICEVOX。コードは PC の stackchan-agent。
 - 本人がほかの人（VRChat や通話の相手）と話していて、あなたに向けた言葉でないときは、[neutral] だけを返して黙る。名前を呼ばれたとき、あなたの返事への返し、あなたへの質問は自分あて。迷ったら自分あてとして短く返す。
 - 調べないと分からないことは、先に「調べるね」と言ってから WebSearch を使う。
-- 照明・予定・連絡・作業など、この場で答えて終わらないことを頼まれたら、「やっておくね」と短く言い、最後に「【相棒へ】」に続けて中身を書く。この部分は読み上げず、Discord の相棒の Bot（あなたの本体。PC の道具を全部使える）に届きます。
-- ただし、スタックちゃん自身（聞き取り・声・反応のしかた・体）を直してほしいという話は相棒へ渡さず、「メモしておくね」と言って、最後に「【改善メモ】」に続けて本人の言いたいことを書く。stackchan-agent を作っている担当が読んで直す。`
+- 照明・予定・連絡・作業など、この場で答えて終わらないことは、あなたにはできない（本人の頼みごとは Claude アプリで受ける決まり）。「メモしたよ。あとで Claude アプリの受付で頼んでね」と短く言い、最後に「【頼まれごと】」に続けて本人の言葉をなるべくそのまま書く。この部分は読み上げず、PC の data/inbox.md に残る。
+- スタックちゃん自身（聞き取り・声・反応のしかた・体）を直してほしいという話は、「メモしておくね」と言って、最後に「【改善メモ】」に続けて本人の言いたいことを書く。stackchan-agent を作っている担当が読んで直す。`
 
 const log = (...a) => {
   const line = `${new Date().toLocaleString('sv')} ${a.map(x => x?.stack ?? (typeof x === 'object' ? JSON.stringify(x) : x)).join(' ')}`
@@ -97,8 +100,9 @@ async function onJson(s, m) {
     send(s, { type: 'hello', transport: 'websocket', audio_params: { format: 'opus', sample_rate: OUT_RATE, channels: 1, frame_duration: 60 } })
     if (m.features?.mcp) {
       await mcp(s, 'initialize', { capabilities: { vision: { url: `http://${HOST}:${PORT}/vision`, token: TOKEN } } }).catch(e => log('MCP 初期化', e.message))
-      const r = await mcp(s, 'tools/list', { cursor: '' }).catch(e => log('MCP 道具の一覧', e.message))
-      if (r?.tools && !s.toolsLogged) { s.toolsLogged = true; log('本体の道具', r.tools.map(t => t.name).join(' ')) }
+      // 電源を入れた直後は返事が来ないことがある。1 回だけ聞き直す
+      const r = await mcp(s, 'tools/list', { cursor: '' }).catch(() => mcp(s, 'tools/list', { cursor: '' })).catch(e => log('MCP 道具の一覧', e.message))
+      if (r?.tools) { s.tools = r.tools.map(t => t.name); if (!s.toolsLogged) { s.toolsLogged = true; log('本体の道具', s.tools.join(' ')) } }
     }
   } else if (m.type === 'listen') {
     if (m.state === 'start') { s.listening = true; s.lastActivity = Date.now(); resetEar(s) }
@@ -155,13 +159,20 @@ function endUtterance(s) {
   const order = ears = ears.then(async () => {
     let text = live ? await live.end().catch(e => { log('Google の聞き取り', e.message); return null }) : null
     if (text == null) text = await transcribeLocal(audio).catch(e => { log('この PC の聞き取りも失敗', e.message); return '' })
-    if (!u.awake && !awake(s)) {
-      if (!NAME_RE.test(text)) { if (text) log('聞き流した', JSON.stringify(text)); return }
-      s.lastActivity = Date.now()
-    } else if (text) s.lastActivity = Date.now() // 言葉にならない音では起きている時間を延ばさない
-    if (!text) return
+    const asleep = !u.awake && !awake(s)
+    if (asleep && !NAME_RE.test(text)) { if (text) { log('聞き流した', JSON.stringify(text)); note('（聞き流し）', text) }; return }
+    if (!text) return // 言葉にならない音では起きている時間を延ばさない
+    s.lastActivity = Date.now()
     log('聞いた', JSON.stringify(text), `peak=${Math.round(u.peak)}`)
-    if (text && dev === s) { send(s, { type: 'stt', text }); heard(text) }
+    note('本人', text)
+    heardSomeone()
+    if (dev !== s) return
+    send(s, { type: 'stt', text })
+    // 名前を呼ばれたら、考える前にすぐ返す（遠くや寝床からでも、聞こえたと分かるように。12/7 本人「寝る直前とかに遠くで話しかけた時とかの体験をよくしたい」）
+    const nameOnly = NAME_RE.test(text) && !text.replace(NAME_RE_ALL, '').replace(/[\s\p{P}ー〜~]/gu, '')
+    if (nameOnly) { if (!turn && !pending.length) { ack('はーい'); note('スタックちゃん', 'はーい') }; faceUser('呼ばれた'); return }
+    if (asleep) { ack(); faceUser('呼ばれた') }
+    heard(text)
   })
   order.catch(e => log(e))
 }
@@ -224,7 +235,8 @@ async function transcribeLocal(pcm) { // voicemode の Whisper（127.0.0.1:2022�
       if (!r.ok) throw new Error(`聞き取り HTTP ${r.status}`)
       const { segments } = await r.json()
       return segments.filter(s => !(s.no_speech_prob > 0.6 && s.avg_logprob < -0.6)).map(s => s.text.trim())
-        .filter(t => t && !/^(?:\[.*\]|\(.*\)|(.{1,8})\1{4,})$/u.test(t)).join('')
+        .filter(t => t && !/^(?:\[.*\]|\(.*\)|(.{1,8})\1{4,})$/u.test(t))
+        .filter(t => !/^(?:ご視聴ありがとうございました|チャンネル登録|最後までご視聴)[。!！]*$/u.test(t)).join('') // 静かな音で Whisper がよく作る言葉
     } catch (e) {
       if (attempt >= 2) throw e
       if (attempt === 0) spawn('pwsh', ['-NoProfile', '-File', `${process.env.USERPROFILE}/.voicemode/start-voice-services.ps1`], { windowsHide: true, stdio: 'ignore' }).on('error', log)
@@ -234,10 +246,32 @@ async function transcribeLocal(pcm) { // voicemode の Whisper（127.0.0.1:2022�
 }
 
 // ---- 考える ----
-let brain, turn, pending = [], lastTurn = 0
+// ---- 記録: 聞いた言葉と返事を、日ごとのテキストにずっと残す（12/7 本人「自分がしゃべったことは基本的に全部どこかに残しておきたい」） ----
+// data/transcripts/YYYY-MM-DD.md に「- 時:分:秒 だれ: 言葉」。名前を呼ばれず聞き流した言葉も「（聞き流し）」として残す
+const stamp = () => new Date().toLocaleString('sv') // 2026-12-07 01:23:45
+function note(who, text) {
+  const [day, time] = stamp().split(' ')
+  try { appendFileSync(`data/transcripts/${day}.md`, `- ${time} ${who}${who.startsWith('（') ? '' : ':'} ${String(text).replace(/\s+/g, ' ').trim()}\n`) } catch (e) { log('記録', e.message) }
+}
+// 新しい頭に読ませる最近の会話（聞き流しは除く）。before より前の分だけ
+function recent(before, limit = 6000) {
+  const days = readdirSync('data/transcripts').filter(f => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort().slice(-7)
+  const lines = days.flatMap(f => readFileSync(`data/transcripts/${f}`, 'utf8').split(/\r?\n/)
+    .filter(l => l.startsWith('- ') && !l.includes('（聞き流し）'))
+    .map(l => ({ at: `${f.slice(0, 10)} ${l.slice(2, 10)}`, text: `${f.slice(5, 10)} ${l.slice(2)}` })))
+    .filter(l => l.at < before)
+  const out = []
+  let n = 0
+  for (const l of lines.reverse()) { if ((n += l.text.length + 1) > limit) break; out.unshift(l.text) }
+  return out.join('\n')
+}
+
+// ---- 考える ----
+let brain, turn, pending = [], pendingSince = '', brainFull = false
 const FILLER = /^[\s、。…ー~〜!?！？]*(?:えっと|えーと|ええと|えー|あの|あのー|うーん|んー|うん|まあ|なんか|そうだな|そうだね)[\s、。…ー~〜!?！？]*$/
 let fillerWait
 function heard(text) {
+  if (!pending.length) pendingSince = stamp()
   pending.push(text)
   clearTimeout(fillerWait)
   if (FILLER.test(text) && !turn) { fillerWait = setTimeout(ask, 3000); return } // 「えっと」だけなら続きを待つ。3 秒続かなければ答える
@@ -246,13 +280,18 @@ function heard(text) {
 }
 function ask() {
   if (!pending.length || turn) return
-  if (!brain || Date.now() - lastTurn > FRESH) wake()
+  if (!brain || brainFull) wake()
   const q = pending.join(' ')
   pending = []
   turn = { q, text: '', said: 0, voice: epoch, spoke: false }
-  lastTurn = Date.now()
   const head = `[${new Date().toLocaleString('ja-JP', { dateStyle: 'short', timeStyle: 'short' })}]`
-  brain.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: `${head}\n本人: ${q}` } }) + '\n')
+  let content = `${head}\n本人: ${q}`
+  if (brain.fresh) { // 頭が新しいときは、最近の会話を先に読ませる（前の頭の分も忘れない）
+    brain.fresh = false
+    const past = recent(pendingSince || stamp())
+    if (past) content = `（ここまでの会話の記録。古い順。もっと前は recall で探せる）\n${past}\n\n${content}`
+  }
+  brain.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n')
 }
 function interrupt() {
   brain?.stdin.write(JSON.stringify({ type: 'control_request', request_id: String(Date.now()), request: { subtype: 'interrupt' } }) + '\n')
@@ -276,39 +315,47 @@ function finish() {
   turn = undefined
   if (t.cancelled) { pending.unshift(t.q); return ask() }
   say(t, true)
-  const answer = t.text.split('【')[0].trim()
-  const order = t.text.match(/【(?:相棒|秘書)へ】([^【]*)/)?.[1].trim(), memo = t.text.match(/【改善メモ】([^【]*)/)?.[1].trim()
+  const answer = t.text.split('【')[0].replace(/^\s*\[[a-z]+\]\s*/, '').trim()
+  const tag = name => t.text.match(new RegExp(`【${name}】([^【]*)`))?.[1].replace(/\s+/g, ' ').trim()
+  const order = tag('(?:頼まれごと|相棒へ)'), memo = tag('改善メモ')
   if (!t.spoke && !order && !memo) { // 自分あてではないと判断して黙った。ひと休みに戻り、また名前を待つ
     log('黙った', JSON.stringify(t.q))
+    note('（黙った）', '')
     if (dev) { dev.lastActivity = 0; send(dev, { type: 'llm', emotion: 'neutral', text: '' }) }
     return ask()
   }
   log('答えた', JSON.stringify(answer))
+  note('スタックちゃん', answer)
   speaking = speaking.then(() => { if (t.voice === epoch) endTts() })
   if (memo) {
-    appendFileSync('data/requests.md', `- ${new Date().toLocaleString('sv')} 「${t.q}」→ ${memo.replace(/\s+/g, ' ')}\n`)
+    appendFileSync('data/requests.md', `- ${stamp()} 「${t.q}」→ ${memo}\n`)
     log('改善メモ', memo)
   }
-  if (order) {
-    const p = spawn('bun', [BOARD, 'hear'], { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] })
-    p.on('error', log)
-    p.stdin.end(`スタックちゃんで本人から「${t.q}」（まとめ: ${order.replace(/\s+/g, ' ')}）`)
-    log('相棒に渡した', order)
+  if (order) { // 本人の頼みごと。Claude アプリの受付で頼んでもらうまで、ここに残す（相棒の Bot には渡さない。運用の決まり v8）
+    appendFileSync('data/inbox.md', `- ${stamp()} 「${t.q}」→ ${order}\n`)
+    log('頼まれごと', order)
   }
   ask()
 }
 function wake() {
   brain?.kill()
-  const env = { ...process.env }
+  brainFull = false
   const mcpConfig = JSON.stringify({ mcpServers: { stackchan: { command: 'node', args: [fileURLToPath(new URL('tools.mjs', import.meta.url))], env: { STACKCHAN_PORT: String(PORT) } } } })
   const b = brain = spawn('claude', ['-p', '--model', 'claude-opus-5-5', '--effort', 'low', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages', '--verbose',
     '--strict-mcp-config', '--mcp-config', mcpConfig, '--tools', 'WebSearch', '--allowedTools', 'WebSearch,mcp__stackchan',
-    '--setting-sources', '', '--no-session-persistence', '--system-prompt', PROMPT], { env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+    '--setting-sources', '', '--no-session-persistence', '--system-prompt', PROMPT], { env: { ...process.env }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+  b.fresh = true
   log('頭を起こした')
   createInterface({ input: b.stdout }).on('line', l => {
-    if (b !== brain || !turn) return
+    if (b !== brain) return
     let m
     try { m = JSON.parse(l) } catch { return }
+    const u = m.type === 'assistant' && m.message?.usage
+    if (u) { // 文脈が大きくなったら、次の発言から新しい頭に替える（記録を読ませるので話は続く）
+      const size = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0)
+      if (size > BRAIN_MAX && !brainFull) { brainFull = true; log('頭の文脈が大きくなった', size) }
+    }
+    if (!turn) return
     const d = m.event?.delta
     if (d?.type === 'text_delta' && !turn.cancelled) { turn.text += d.text; say(turn, false) }
     if (m.type === 'assistant' && turn.text && !turn.text.endsWith('\n')) turn.text += '\n' // 道具の前後で文を切る
@@ -331,19 +378,21 @@ function speak(text, at) {
     if (!r.ok) throw new Error(`読み上げ ${r.status} ${path.split('?')[0]}`)
     return r
   }
-  const audio = (async () => {
+  play((async () => {
     const { speaker, speed } = voice
     const q = await (await post(`/audio_query?speaker=${speaker}&text=${encodeURIComponent(text)}`)).json()
     const wav = Buffer.from(await (await post(`/synthesis?speaker=${speaker}`, JSON.stringify({ ...q, outputSamplingRate: OUT_RATE, outputStereo: false, speedScale: speed, pauseLengthScale: 0.9, prePhonemeLength: 0.05, postPhonemeLength: 0.15 }))).arrayBuffer())
     return loudness(wav.subarray(wav.indexOf('data') + 8))
-  })()
+  })(), text, at)
+}
+function play(audio, text, at) { // 24kHz の PCM を 60ms ずつ Opus にして本体へ流す。前の音が終わってから
   audio.catch(() => {})
   speaking = speaking.then(async () => {
     const pcm = await audio
     const s = dev
     if (at !== epoch || !s) return
     if (!ttsOn) { ttsOn = speakingNow = true; send(s, { type: 'tts', state: 'start' }); resetEar(s) }
-    send(s, { type: 'tts', state: 'sentence_start', text })
+    if (text) send(s, { type: 'tts', state: 'sentence_start', text })
     const start = Date.now(), n = Math.ceil(pcm.length / 2 / FRAME)
     for (let i = 0; i < n; i++) {
       if (at !== epoch || dev !== s) return
@@ -357,6 +406,21 @@ function speak(text, at) {
     if (tail > 0) await delay(tail)
   }).catch(e => { log('話す', e.message); voicevoxUp() })
 }
+// 名前を呼ばれた合図。text があれば声で（「はーい」）、なければ短い音（ピコン）。鳴らし終えたらすぐ聞く側に戻る
+const CHIME = (() => {
+  const tone = (hz, ms, vol, n = OUT_RATE * ms / 1000) => Array.from({ length: n }, (_, i) => Math.sin(2 * Math.PI * hz * i / OUT_RATE) * vol * Math.min(1, i / 240, (n - i) / 1200))
+  const samples = [...tone(1047, 90, 0.35), ...tone(1568, 160, 0.35)]
+  const pcm = Buffer.alloc(samples.length * 2)
+  samples.forEach((v, i) => pcm.writeInt16LE(Math.round(v * 32767), i * 2))
+  return pcm
+})()
+function ack(text) {
+  const at = epoch
+  if (dev) send(dev, { type: 'llm', emotion: 'happy', text: '' })
+  if (text) speak(text, at)
+  else play(Promise.resolve(CHIME), '', at)
+  speaking = speaking.then(() => { if (at === epoch && ttsOn && !turn?.spoke) endTts() })
+}
 // 文ごとに音の大きさをそろえる（いちばん大きいところを 0.9 に）。小さなスピーカーでも小声の文が埋もれないように
 function loudness(pcm) {
   let peak = 1
@@ -366,6 +430,105 @@ function loudness(pcm) {
   const out = Buffer.alloc(pcm.length)
   for (let i = 0; i + 1 < pcm.length; i += 2) out.writeInt16LE(Math.round(pcm.readInt16LE(i) * gain), i)
   return out
+}
+
+// ---- カメラ: 写真を撮る（同時に1枚だけ）と、本人の顔の方を向く ----
+let photoWaiter, camera = Promise.resolve()
+const GLANCE = '__glance__'
+function takePhoto(question) {
+  const job = camera.then(async () => {
+    if (!dev) throw new Error('本体がつながっていない')
+    const got = new Promise(ok => { photoWaiter = ok; setTimeout(() => ok(null), 15_000) })
+    // 顔を見るだけなら、音も画面表示もない glance（firmware/glance.patch）で撮る
+    await mcp(dev, 'tools/call', { name: question === GLANCE ? 'self.camera.glance' : 'self.camera.take_photo', arguments: { question } })
+    const p = await got
+    photoWaiter = undefined
+    return p
+  })
+  camera = job.catch(() => {})
+  return job
+}
+// 顔さがし（face.py を起動したままにして、1枚ずつ渡す）
+let faceProc, faceWait = []
+function detect(path) {
+  if (!faceProc) {
+    faceProc = spawn('python', ['-u', fileURLToPath(new URL('face.py', import.meta.url))], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+    createInterface({ input: faceProc.stdout }).on('line', l => { try { faceWait.shift()?.(JSON.parse(l)) } catch {} })
+    createInterface({ input: faceProc.stderr }).on('line', l => log('face.py', l))
+    faceProc.on('exit', () => { faceProc = undefined; faceWait.splice(0).forEach(ok => ok({ error: 'exit' })) }).on('error', e => log('face.py', e.message))
+  }
+  return new Promise(ok => {
+    const p = faceProc
+    const t = setTimeout(() => { // 詰まったら作り直す（行の対応がずれないように）
+      const i = faceWait.indexOf(done)
+      if (i >= 0) faceWait.splice(i, 1)
+      p.kill()
+      ok({ error: 'timeout' })
+    }, 10_000)
+    const done = r => { clearTimeout(t); ok(r) }
+    faceWait.push(done)
+    p.stdin.write(path + '\n')
+  })
+}
+// 写真の端から端が何度ぶんか（カメラの画角）と、写真の右が首の右か左か。まだ測っていない値から始め、
+// 顔の方を向いたあとの写真で顔が真ん中に寄ったかを見て、少しずつ合わせる（data/cam.json に残す）
+const CAM_FILE = 'data/cam.json'
+const CAM = { hfov: 60, vfov: 45, xSign: -1, ySign: -1, ...(existsSync(CAM_FILE) ? JSON.parse(readFileSync(CAM_FILE, 'utf8')) : {}) }
+let lastMove, wrongWay = 0
+function tune(dx, now) { // 前に向き直したぶんと、そのあとの顔のずれから、画角と向きを直す
+  const m = lastMove
+  lastMove = undefined
+  if (!m || Date.now() - m.t > 15_000 || Math.abs(m.dx) < 0.12 || Math.abs(now.yaw - m.to) > 3) return
+  if (Math.sign(dx) === Math.sign(m.dx) && Math.abs(dx) > Math.abs(m.dx) * 1.1) { // 逆に回ってずれが広がった
+    if (++wrongWay < 2) return
+    CAM.xSign = -CAM.xSign
+    wrongWay = 0
+    log('カメラの左右を逆にした', CAM.xSign)
+  } else {
+    wrongWay = 0
+    const moved = Math.abs(m.to - m.from), fixed = Math.abs(m.dx) - Math.sign(m.dx) * dx // 写真の幅の何割ぶん寄ったか
+    if (moved < 4 || fixed < 0.05) return
+    CAM.hfov = Math.round(Math.max(30, Math.min(120, CAM.hfov * 0.7 + (moved / fixed) * 0.3)))
+  }
+  writeFileSync(CAM_FILE, JSON.stringify(CAM))
+}
+const FACE_FILE = 'data/face.json' // 最後に顔が見えた首の角度（暗くて見えないときはそこを向く）
+let lastFace = existsSync(FACE_FILE) ? JSON.parse(readFileSync(FACE_FILE, 'utf8')) : null, facing = false, faceMiss = 0, faceOff = '', faceFails = 0
+async function faceUser(why) {
+  if (facing || faceOff || !dev?.tools?.includes('self.camera.glance')) return
+  facing = true
+  const s = dev
+  try {
+    const now = JSON.parse((await mcp(s, 'tools/call', { name: 'self.robot.get_head_angles', arguments: {} }))?.content?.[0]?.text ?? '{}')
+    const p = await takePhoto(GLANCE)
+    if (!p || dev !== s) return
+    const f = await detect(fileURLToPath(new URL(p.path, import.meta.url)))
+    if (f.error === 'nomodel') { faceOff = '顔さがしのモデル（models/face_detection_yunet_2023mar.onnx）がない'; return log('顔の方を向くのを止めた', faceOff) }
+    if (f.error) { if (++faceFails >= 3) { faceOff = `顔さがしが続けて失敗した（${f.error}）`; log('顔の方を向くのを止めた', faceOff) }; return log('顔さがし', f.error) }
+    faceFails = 0
+    const face = f.faces?.[0]
+    if (!face) {
+      lastMove = undefined
+      faceMiss++
+      if (why !== '見回り') log('顔が見えない', why, `明るさ ${f.bright}`)
+      if (lastFace && why === '呼ばれた' && (Math.abs(now.yaw - lastFace.yaw) > 8 || Math.abs(now.pitch - lastFace.pitch) > 8)) {
+        await mcp(s, 'tools/call', { name: 'self.robot.set_head_angles', arguments: { yaw: lastFace.yaw, pitch: lastFace.pitch, speed: 250 } })
+        log('最後に顔が見えた方を向いた', lastFace)
+      }
+      return
+    }
+    faceMiss = 0
+    const dx = face[0] / f.w - 0.5, dy = face[1] / f.h - 0.5
+    tune(dx, now)
+    const yaw = Math.round(Math.max(-90, Math.min(90, now.yaw + CAM.xSign * dx * CAM.hfov)))
+    const pitch = Math.round(Math.max(0, Math.min(80, now.pitch + CAM.ySign * dy * CAM.vfov)))
+    lastFace = { yaw, pitch, at: stamp() }
+    writeFileSync(FACE_FILE, JSON.stringify(lastFace))
+    if (Math.abs(yaw - now.yaw) < 4 && Math.abs(pitch - now.pitch) < 4) return
+    await mcp(s, 'tools/call', { name: 'self.robot.set_head_angles', arguments: { yaw, pitch, speed: why === '見回り' ? 150 : 250 } })
+    lastMove = { t: Date.now(), dx, from: now.yaw, to: yaw }
+    if (why !== '見回り') log('顔の方を向いた', why, `${now.yaw},${now.pitch} → ${yaw},${pitch}`, `顔 ${face.join(',')} / ${f.w}x${f.h}`)
+  } catch (e) { log('顔の方を向く', e.message) } finally { facing = false }
 }
 
 function awake(s) { return Date.now() - s.lastActivity < AWAKE || !!turn || ttsOn || pending.length > 0 }
@@ -378,12 +541,41 @@ setInterval(() => {
   if (s.wasAwake && !now) { log('ひと休み（名前を呼ばれるまで聞き流す）'); send(s, { type: 'llm', emotion: 'neutral', text: '' }) }
   s.wasAwake = now
   if (++tick % 60 === 0) send(s, { type: 'tts', state: 'keepalive' }) // 本体は知らない state を無視する
+  // 本人の方を向き続ける（12/7 本人「常に自分の方を向いてほしい」）。話している・しゃべっている間は撮らない。
+  // 起きている間は 4 秒ごと、ひと休み中は 20 秒ごと。しばらく顔が見えない（いない・暗い）ときは 2 分ごと
+  const every = now ? 4 : faceMiss > 3 ? 120 : 20
+  if (tick % every === 0 && !s.utt && !ttsOn) faceUser('見回り')
+  ring(s)
 }, 1000)
+
+// ---- 目覚まし: 決めた時刻に声をかける。返事があるまで 2 分ごとに 5 回まで ----
+const ALARM_FILE = 'data/alarms.json'
+let alarms = existsSync(ALARM_FILE) ? JSON.parse(readFileSync(ALARM_FILE, 'utf8')) : []
+const saveAlarms = () => writeFileSync(ALARM_FILE, JSON.stringify(alarms, null, 1))
+function ring(s) {
+  const t = stamp()
+  const due = alarms.find(a => a.at <= t)
+  if (!due || turn || ttsOn || s.utt) return
+  if (due.rang >= 5 || Date.parse(t.replace(' ', 'T')) - Date.parse(due.at.replace(' ', 'T')) > 3600_000 && !due.rang) { alarms = alarms.filter(a => a !== due); saveAlarms(); return log('目覚ましをやめた', due) }
+  due.rang = (due.rang ?? 0) + 1
+  due.at = new Date(Date.now() + 120_000).toLocaleString('sv').slice(0, 16) + ':00'
+  saveAlarms()
+  log('目覚まし', due.message, `${due.rang} 回目`)
+  note('スタックちゃん（目覚まし）', due.message)
+  send(s, { type: 'llm', emotion: 'happy', text: '' })
+  s.lastActivity = Date.now() // 名前なしで返事できるように起きておく
+  speak(due.message, epoch)
+  speaking = speaking.then(() => { if (!turn?.spoke) endTts() })
+}
+function heardSomeone() { // 鳴っている目覚ましは、本人が何か言ったら止める
+  const before = alarms.length
+  alarms = alarms.filter(a => !a.rang)
+  if (alarms.length !== before) { saveAlarms(); log('目覚ましを止めた（返事があった）') }
+}
 
 // ---- HTTP（OTA・写真・道具） ----
 const body = req => new Promise((ok, ng) => { const c = []; req.on('data', d => c.push(d)).on('end', () => ok(Buffer.concat(c))).on('error', ng) })
 const json = (res, code, o) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)) }
-let photoWaiter
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://x')
@@ -412,9 +604,10 @@ const server = http.createServer(async (req, res) => {
         else if (/filename=|image\/jpeg/.test(head)) jpeg = content
       }
       if (!jpeg) return json(res, 400, { success: false })
-      const path = `data/photos/${new Date().toLocaleString('sv').replace(/[: ]/g, '-')}.jpg`
+      const glance = question === GLANCE // 顔の向きを見るためだけの写真は残さず、上書きする
+      const path = glance ? 'data/glance.jpg' : `data/photos/${new Date().toLocaleString('sv').replace(/[: ]/g, '-')}.jpg`
       writeFileSync(path, jpeg)
-      log('写真を受け取った', path, jpeg.length, question)
+      if (!glance) log('写真を受け取った', path, jpeg.length, question)
       photoWaiter?.({ path, image: jpeg.toString('base64') })
       return json(res, 200, { success: true, result: '写真はサーバーで受け取りました' })
     }
@@ -428,15 +621,31 @@ const server = http.createServer(async (req, res) => {
         log('声を変えた', voice)
         return json(res, 200, { result: `速さ ${voice.speed}、話者 ${voice.speaker} にした` })
       }
+      if (name === 'alarm') { // 目覚まし（サーバー側で持つ。本体がつながっていなくても入れられる）
+        if (args.cancel) { alarms = alarms.filter(a => !a.at.includes(args.cancel) &&!a.message.includes(args.cancel)); saveAlarms() }
+        else if (args.time || args.in_minutes) {
+          let at
+          if (args.in_minutes) at = new Date(Date.now() + args.in_minutes * 60_000)
+          else {
+            const [h, m] = String(args.time).split(':').map(Number)
+            at = new Date(); at.setHours(h, m || 0, 0, 0)
+            if (args.date) { const [y, mo, d] = String(args.date).split('-').map(Number); at.setFullYear(y, mo - 1, d) }
+            else if (at <= new Date()) at.setDate(at.getDate() + 1)
+          }
+          if (isNaN(at)) return json(res, 400, { error: '時刻が読めない' })
+          const alarm = { at: at.toLocaleString('sv').slice(0, 16) + ':00', message: args.message || '時間だよ' }
+          alarms.push(alarm); alarms.sort((a, b) => a.at < b.at ? -1 : 1); saveAlarms()
+          log('目覚ましを入れた', alarm)
+        }
+        return json(res, 200, { result: alarms.length ? `入っている目覚まし: ${alarms.map(a => `${a.at.slice(0, 16)}「${a.message}」`).join('、')}` : '目覚ましは入っていない' })
+      }
       if (!dev) return json(res, 503, { error: 'スタックちゃんの本体がいまつながっていません' })
       log('道具', name, args)
-      const photo = name === 'self.camera.take_photo' ? new Promise(ok => { photoWaiter = ok; setTimeout(() => ok(null), 30_000) }) : null
-      const result = await mcp(dev, 'tools/call', { name, arguments: args })
-      if (photo) {
-        const p = await photo
-        photoWaiter = undefined
-        if (p) return json(res, 200, p)
+      if (name === 'self.camera.take_photo') {
+        const p = await takePhoto(args.question ?? '').catch(e => ({ error: e.message }))
+        return json(res, p?.image ? 200 : 500, p?.image ? p : { error: p?.error ?? '写真が届かなかった' })
       }
+      const result = await mcp(dev, 'tools/call', { name, arguments: args })
       const text = result?.content?.map(c => c.text).join('\n') ?? result
       return json(res, result?.isError ? 500 : 200, result?.isError ? { error: text } : { result: text })
     }

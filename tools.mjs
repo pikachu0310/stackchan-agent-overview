@@ -1,6 +1,8 @@
 // スタックちゃんの体を Claude から動かす道具（MCP、stdio）。server.mjs が起動する claude -p に渡す。
 // 中身は server.mjs の /tool へ頼むだけ。つながっている本体の MCP の道具を呼ぶ。
 import { createInterface } from 'node:readline'
+import { readdirSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 
 const PORT = process.env.STACKCHAN_PORT ?? '8003'
 const tools = [
@@ -29,7 +31,31 @@ const tools = [
     description: '自分の話す速さと声を変える。speed は 0.8〜1.6（ふだん 1.1、大きいほど速い）。speaker は VOICEVOX の話者番号（3 ずんだもん、8 春日部つむぎ、2 四国めたん、13 青山龍星 など）。「速い」「聞き取りにくい」と言われたら speed を 0.1 ずつ下げる。設定は残る。',
     inputSchema: { type: 'object', properties: { speed: { type: 'number' }, speaker: { type: 'integer' } } },
   },
+  {
+    name: 'recall', device: 'local',
+    description: '前の会話の記録（data/transcripts、日ごと。本人の言葉・自分の返事・名前なしで聞き流した言葉）を探す。「前に何て言ってた？」「昨日の話」「覚えてる？」のときや、最初に読んだ記録より前のことが要るときに使う。words は空白区切りで全部を含む行を探す。date（YYYY-MM-DD）だけなら、その日の記録を全部返す。',
+    inputSchema: { type: 'object', properties: { words: { type: 'string' }, date: { type: 'string' } } },
+  },
+  {
+    name: 'set_alarm', device: 'alarm',
+    description: '決めた時刻に声をかける（目覚まし・タイマー）。time は "07:30"（過ぎていれば明日）、date は "2026-12-08"（省略可）、in_minutes は何分後か。message は時間に読み上げる言葉（「おはよう、7時半だよ」など、話し言葉で）。返事があるまで 2 分ごとに 5 回まで言う。cancel に時刻か言葉を入れると消す。何も入れなければ一覧。',
+    inputSchema: { type: 'object', properties: { time: { type: 'string' }, date: { type: 'string' }, in_minutes: { type: 'number' }, message: { type: 'string' }, cancel: { type: 'string' } } },
+  },
 ]
+
+// 会話の記録を探す（server.mjs が data/transcripts/YYYY-MM-DD.md に書いている）
+const DIR = fileURLToPath(new URL('data/transcripts/', import.meta.url))
+function recall({ words = '', date = '' }) {
+  const days = readdirSync(DIR).filter(f => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort()
+  if (date && !words) {
+    const f = days.find(d => d.startsWith(date))
+    return f ? readFileSync(DIR + f, 'utf8').slice(-12000) : `${date} の記録はない（記録がある日: ${days.map(d => d.slice(0, 10)).join(' ')}）`
+  }
+  const keys = words.split(/\s+/).filter(Boolean).map(k => k.toLowerCase())
+  const hits = days.filter(d => !date || d.startsWith(date)).flatMap(d => readFileSync(DIR + d, 'utf8').split(/\r?\n/)
+    .filter(l => l && keys.every(k => l.toLowerCase().includes(k))).map(l => `${d.slice(0, 10)} ${l.slice(2)}`))
+  return hits.length ? hits.slice(-60).join('\n') : '見つからなかった'
+}
 
 const send = m => process.stdout.write(JSON.stringify(m) + '\n')
 createInterface({ input: process.stdin }).on('line', async line => {
@@ -42,6 +68,9 @@ createInterface({ input: process.stdin }).on('line', async line => {
     const tool = tools.find(t => t.name === m.params.name)
     if (!tool) return reply({ content: [{ type: 'text', text: '知らない道具です' }], isError: true })
     let args = { ...m.params.arguments }
+    if (tool.name === 'recall') {
+      try { return reply({ content: [{ type: 'text', text: recall(args) }] }) } catch (e) { return reply({ content: [{ type: 'text', text: `記録を読めなかった: ${e.message}` }], isError: true }) }
+    }
     if (tool.name === 'move_head') args = { yaw: args.yaw ?? -9999, pitch: args.pitch ?? -9999, speed: args.speed ?? 150 }
     try {
       const r = await fetch(`http://127.0.0.1:${PORT}/tool`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: tool.device, arguments: args }), signal: AbortSignal.timeout(30_000) })

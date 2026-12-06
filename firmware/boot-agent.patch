@@ -1,0 +1,13 @@
+diff --git a/main/hal/board/hal_bridge.h b/main/hal/board/hal_bridge.h
+index aab08f0..9d7b3f0 100644
+--- a/main/hal/board/hal_bridge.h
++++ b/main/hal/board/hal_bridge.h
+@@ -28,7 +28,7 @@ struct XiaozhiConfig_t {
+     uint32_t idleShutdownTimeSeconds = 600;
+     bool allowShutdownWhenCharging   = false;
+     uint8_t idleRandomMovementLevel  = 2;
+-    bool startAiAgentOnBoot          = false;
++    bool startAiAgentOnBoot          = true;  // stackchan-agent: 電源を入れたら AI Agent（ずっと聞く）で始める
+ };
+ 
+ void lock();
