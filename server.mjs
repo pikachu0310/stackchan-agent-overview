@@ -289,7 +289,9 @@ function ask() {
   if (!brain || brainFull) wake()
   const q = pending.join(' ')
   pending = []
-  turn = { q, text: '', said: 0, voice: epoch, spoke: false }
+  const t = turn = { q, text: '', said: 0, voice: epoch, spoke: false }
+  // 考えている間の顔。すぐ答えが来るときは出さない（顔がぱっと替わってちらつかないように）。答えの最初の表情か、黙るときの neutral で戻る
+  setTimeout(() => { if (turn === t && !t.emotion && dev) send(dev, { type: 'llm', emotion: 'doubtful', text: '' }) }, 800)
   const head = `[${new Date().toLocaleString('ja-JP', { dateStyle: 'short', timeStyle: 'short' })}]`
   let content = `${head}\n本人: ${q}`
   if (brain.fresh) { // 頭が新しいときは、最近の会話を先に読ませる（前の頭の分も忘れない）
