@@ -148,7 +148,7 @@ VOICEVOX の音を 24kHz に落とし、Opus（48kbps、60ms ごと）で本体�
 
 いまはタップで通話を止めても 5 秒で開き直すので、黙らせる手段はない。
 
-ほかに公式 repo（m5stack/StackChan）へ当てる変更は `firmware/stackchan-firmware.patch`（repo の `firmware/` で `git apply`）: 黙って撮る道具 `self.camera.glance`、電源を入れたら AI Agent で始める、サーバーが首を動かしたら気ままな首振りを 30 秒止める、首の動きと声の途切れの修正、電池で 30 分さわられないと電源を切る、版 1.6.5。
+ほかに公式 repo（m5stack/StackChan）へ当てる変更は `firmware/stackchan-firmware.patch`（repo の `firmware/` で `git apply`）: 黙って撮る道具 `self.camera.glance`、電源を入れたら AI Agent で始める、サーバーが首を動かしたら気ままな首振りを 30 秒止める、首の動きと声の途切れの修正、電池で 30 分さわられないと電源を切る、聞いている間も目をときどき動かす（公式は待機中だけで、ずっと聞く変更ではほぼ出なかった。眠い顔のときは止める）、大きく振り向くときは目を先にその方へ向け、0.14 秒遅れて首を動かし、首が向くにつれて目を真ん中へ戻す（8 度より小さい向き直しではしない）、版 1.6.6。
 
 ## ためす
 

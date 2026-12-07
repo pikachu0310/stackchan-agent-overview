@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index b2fd439..5d1bd0d 100644
+index b2fd439..acefb10 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -7,7 +7,7 @@ if(CMAKE_GENERATOR MATCHES "^Ninja")
@@ -7,7 +7,7 @@ index b2fd439..5d1bd0d 100644
  endif()
  
 -set(PROJECT_VER "1.6.2")
-+set(PROJECT_VER "1.6.5")
++set(PROJECT_VER "1.6.6")
  add_definitions(-DFIRMWARE_VERSION=\"${PROJECT_VER}\")
  
  # Add this line to disable the specific warning
@@ -63,10 +63,36 @@ index 8dba5d3..346483b 100644
      auto TryLockFrame()
      {
 diff --git a/main/hal/board/stackchan_display.cc b/main/hal/board/stackchan_display.cc
-index b43b893..5eff436 100644
+index b43b893..ef9b626 100644
 --- a/main/hal/board/stackchan_display.cc
 +++ b/main/hal/board/stackchan_display.cc
-@@ -356,6 +356,8 @@ void StackChanAvatarDisplay::SetEmotion(const char* emotion)
+@@ -270,6 +270,7 @@ void StackChanAvatarDisplay::SetupUI()
+     stackchan.addModifier(std::make_unique<BreathModifier>());
+     blink_modifier_id_ = stackchan.addModifier(std::make_unique<BlinkModifier>());
+     stackchan.addModifier(std::make_unique<HeadPetModifier>());
++    stackchan.addModifier(std::make_unique<GazeLeadModifier>());  // stackchan-agent: 振り向くとき目を先に
+     stackchan.addModifier(std::make_unique<ImuEventModifier>());
+ 
+     preview_image_ = lv_image_create(lv_screen_active());
+@@ -332,6 +333,9 @@ void StackChanAvatarDisplay::SetEmotion(const char* emotion)
+ 
+     auto& avatar = stackchan.avatar();
+ 
++    // stackchan-agent: 眠い顔のあいだは、聞いている間の目の動きを止める
++    sleepy_face_ = false;
++
+     // Map emotion string to stackchan::Emotion
+     if (strcmp(emotion, "neutral") == 0) {
+         avatar.setEmotion(Emotion::Neutral);
+@@ -349,6 +353,7 @@ void StackChanAvatarDisplay::SetEmotion(const char* emotion)
+         avatar.setEmotion(Emotion::Sleepy);
+         avatar.setSpeech("Zzz…");
+         is_sleeping_ = true;
++        sleepy_face_ = true;
+         // avatar.mouth().setWeight(10);
+ 
+         // Stop idle motion
+@@ -356,6 +361,8 @@ void StackChanAvatarDisplay::SetEmotion(const char* emotion)
          if (idle_motion_modifier_id_ >= 0) {
              stackchan.removeModifier(idle_motion_modifier_id_);
              idle_motion_modifier_id_ = -1;
@@ -75,7 +101,7 @@ index b43b893..5eff436 100644
              stackchan.removeModifier(idle_expression_modifier_id_);
              idle_expression_modifier_id_ = -1;
          }
-@@ -468,6 +470,11 @@ void StackChanAvatarDisplay::SetTheme(Theme* theme)
+@@ -468,6 +475,11 @@ void StackChanAvatarDisplay::SetTheme(Theme* theme)
  #include <hal/board/hal_bridge.h>
  static bool _is_xiaozhi_ready = false;
  static bool _is_xiaozhi_idle  = false;
@@ -87,7 +113,7 @@ index b43b893..5eff436 100644
  bool hal_bridge::is_xiaozhi_ready()
  {
      return _is_xiaozhi_ready;
-@@ -494,6 +501,7 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
+@@ -494,6 +506,7 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
  
      bool is_idle      = false;
      bool is_listening = false;
@@ -95,7 +121,16 @@ index b43b893..5eff436 100644
  
      if (strcmp(status, Lang::Strings::LISTENING) == 0) {
          if (speaking_modifier_id_ >= 0) {
-@@ -535,10 +543,10 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
+@@ -503,6 +516,8 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
+             speaking_modifier_id_ = -1;
+         }
+ 
++        is_listening = true;
++
+         GetHAL().setRgbColor(0, 0, 50, 0);
+         GetHAL().refreshRgb();
+ 
+@@ -535,10 +550,10 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
      if (is_idle) {
          // Start idle motion
          ESP_LOGW(TAG, "Start idle motion");
@@ -110,15 +145,32 @@ index b43b893..5eff436 100644
              idle_expression_modifier_id_ = stackchan.addModifier(std::make_unique<IdleExpressionModifier>());
          }
  
-@@ -549,6 +557,8 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
+@@ -549,6 +564,13 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
          if (idle_motion_modifier_id_ >= 0) {
              stackchan.removeModifier(idle_motion_modifier_id_);
              idle_motion_modifier_id_ = -1;
 +        }
-+        if (idle_expression_modifier_id_ >= 0) {
++        // stackchan-agent: 聞いている間も、目をときどき動かす（ずっと聞く変更で STANDBY にほぼ戻らないため）
++        if (is_listening && !sleepy_face_) {
++            if (idle_expression_modifier_id_ < 0) {
++                idle_expression_modifier_id_ = stackchan.addModifier(std::make_unique<IdleExpressionModifier>());
++            }
++        } else if (idle_expression_modifier_id_ >= 0) {
              stackchan.removeModifier(idle_expression_modifier_id_);
              idle_expression_modifier_id_ = -1;
          }
+diff --git a/main/hal/board/stackchan_display.h b/main/hal/board/stackchan_display.h
+index f16f1f3..943eb8e 100644
+--- a/main/hal/board/stackchan_display.h
++++ b/main/hal/board/stackchan_display.h
+@@ -19,6 +19,7 @@ private:
+     int idle_expression_modifier_id_    = -1;
+     int blink_modifier_id_              = -1;
+     bool is_sleeping_                   = false;
++    bool sleepy_face_                   = false;
+     uint8_t idle_motion_level_          = 2;
+ 
+     lv_obj_t* preview_image_                         = nullptr;
 diff --git a/main/hal/hal.cpp b/main/hal/hal.cpp
 index 3ca8a14..21478cc 100644
 --- a/main/hal/hal.cpp
@@ -142,32 +194,43 @@ index 3ca8a14..21478cc 100644
  
          if (!hal_bridge::is_xiaozhi_ready()) {
 diff --git a/main/hal/hal_mcp.cpp b/main/hal/hal_mcp.cpp
-index 0d73851..12603f5 100644
+index 0d73851..57737f6 100644
 --- a/main/hal/hal_mcp.cpp
 +++ b/main/hal/hal_mcp.cpp
-@@ -8,6 +8,11 @@
+@@ -8,6 +8,12 @@
  #include <mcp_server.h>
  #include <stackchan/stackchan.h>
  #include <apps/common/common.h>
 +#include "board/hal_bridge.h"
 +#include "board/stackchan_camera.h"
 +#include <stackchan/modifiers/idle_motion.h>
++#include <stackchan/modifiers/gaze_lead.h>
 +#include <esp_heap_caps.h>
 +#include "image_to_jpeg.h"
  
  using namespace stackchan;
  
-@@ -58,6 +63,9 @@ void Hal::xiaozhi_mcp_init()
+@@ -58,13 +64,12 @@ void Hal::xiaozhi_mcp_init()
  
                             LvglLockGuard lock;
  
+-                           auto& motion = GetStackChan().motion();
+-                           if (pitch != -9999) {
+-                               motion.pitchServo().moveWithSpeed(pitch * 10, speed);
+-                           }
+-                           if (yaw != -9999) {
+-                               motion.yawServo().moveWithSpeed(yaw * 10, speed);
+-                           }
 +                           // stackchan-agent: 頼まれた向きを 30 秒は保つ（待機中の気ままな首振りで上書きしない）
 +                           IdleMotionModifier::hold(30000);
 +
-                            auto& motion = GetStackChan().motion();
-                            if (pitch != -9999) {
-                                motion.pitchServo().moveWithSpeed(pitch * 10, speed);
-@@ -146,4 +154,33 @@ void Hal::xiaozhi_mcp_init()
++                           // stackchan-agent: 大きく振り向くときは、目を先にその方へ向けてから首を動かす
++                           GazeLeadModifier::request(yaw != -9999 ? yaw * 10 : GazeLeadModifier::kNone,
++                                                     pitch != -9999 ? pitch * 10 : GazeLeadModifier::kNone, speed);
+ 
+                            return true;
+                        });
+@@ -146,4 +151,33 @@ void Hal::xiaozhi_mcp_init()
                             tools::stop_reminder(id);
                             return true;
                         });
@@ -201,6 +264,169 @@ index 0d73851..12603f5 100644
 +                           return image;
 +                       });
  }
+diff --git a/main/stackchan/modifiers/gaze_lead.h b/main/stackchan/modifiers/gaze_lead.h
+new file mode 100644
+index 0000000..14f8b67
+--- /dev/null
++++ b/main/stackchan/modifiers/gaze_lead.h
+@@ -0,0 +1,133 @@
++/*
++ * stackchan-agent: 振り向くとき、目を先にその方へ向け、少し遅れて首を動かす。
++ * 首が向くにつれて目を真ん中へ戻す（作者の「First eyes, then face」の動き）。
++ */
++#pragma once
++#include "../modifiable.h"
++#include <smooth_ui_toolkit.hpp>
++#include <hal/hal.h>
++#include <cstdint>
++#include <cstdlib>
++#include <algorithm>
++
++namespace stackchan {
++
++class GazeLeadModifier : public Modifier {
++public:
++    static constexpr int kNone = -9999;
++
++    // 首の向きを頼む（角度は 0.1 度単位。動かさない軸は kNone）。
++    // 動きが小さいときは目を先に動かさず、すぐ首を動かす。
++    static void request(int yaw, int pitch, int speed)
++    {
++        _req_yaw   = yaw;
++        _req_pitch = pitch;
++        _req_speed = speed;
++        _has_req   = true;
++    }
++
++    // 目を先に動かしている最中か（待機の表情が目を上書きしないように見る）
++    static bool active()
++    {
++        return _phase != Phase::Idle;
++    }
++
++    void _update(Modifiable& stackchan) override
++    {
++        auto& motion = stackchan.motion();
++        uint32_t now = GetHAL().millis();
++
++        if (_has_req) {
++            _has_req = false;
++            start(stackchan, now);
++        }
++
++        if (_phase == Phase::Lead) {
++            if (now < _move_at) {
++                return;
++            }
++            if (_yaw != kNone) motion.yawServo().moveWithSpeed(_yaw, _speed);
++            if (_pitch != kNone) motion.pitchServo().moveWithSpeed(_pitch, _speed);
++            _phase   = Phase::Follow;
++            _give_up = now + 4000;
++            return;
++        }
++
++        if (_phase == Phase::Follow) {
++            // 首が残りどれだけあるかの割合だけ、目のずれを残す
++            float left = 0.0f;
++            if (_yaw != kNone && _yaw_span > 0) {
++                left = std::max(left, std::abs(_yaw - motion.yawServo().getCurrentAngle()) / (float)_yaw_span);
++            }
++            if (_pitch != kNone && _pitch_span > 0) {
++                left = std::max(left, std::abs(_pitch - motion.pitchServo().getCurrentAngle()) / (float)_pitch_span);
++            }
++            left = std::min(left, 1.0f);
++            if (left < 0.1f || now > _give_up) {
++                left   = 0.0f;
++                _phase = Phase::Idle;
++            }
++            set_eyes(stackchan, (int)(_eye_x * left), (int)(_eye_y * left));
++        }
++    }
++
++private:
++    enum class Phase { Idle, Lead, Follow };
++
++    void start(Modifiable& stackchan, uint32_t now)
++    {
++        auto& motion = stackchan.motion();
++        _yaw        = _req_yaw;
++        _pitch      = _req_pitch;
++        _speed      = _req_speed;
++        int cur_yaw = motion.yawServo().getCurrentAngle();
++        int cur_pit = motion.pitchServo().getCurrentAngle();
++        int dyaw    = _yaw == kNone ? 0 : _yaw - cur_yaw;
++        int dpitch  = _pitch == kNone ? 0 : _pitch - cur_pit;
++        _yaw_span   = std::abs(dyaw);
++        _pitch_span = std::abs(dpitch);
++
++        // 8 度より小さい向き直しは、目を先に動かさない（顔を追う細かな直しで目がぴくぴくしないように）
++        if (_yaw_span < 80 && _pitch_span < 80) {
++            if (_yaw != kNone) motion.yawServo().moveWithSpeed(_yaw, _speed);
++            if (_pitch != kNone) motion.pitchServo().moveWithSpeed(_pitch, _speed);
++            return;
++        }
++
++        // yaw は負が「自分の左」＝見ている人の右。画面の目は x が正で右へ動く。
++        // pitch は正が上。画面の目は y が負で上へ動く。
++        _eye_x = uitk::clamp(-dyaw / 6, -60, 60);
++        _eye_y = uitk::clamp(-dpitch / 6, -45, 45);
++        set_eyes(stackchan, _eye_x, _eye_y);
++        _move_at = now + 140;
++        _phase   = Phase::Lead;
++    }
++
++    void set_eyes(Modifiable& stackchan, int x, int y)
++    {
++        if (!stackchan.hasAvatar() || stackchan.avatar().isModifyLocked()) {
++            return;
++        }
++        auto& avatar = stackchan.avatar();
++        avatar.leftEye().setPosition({x, y});
++        avatar.rightEye().setPosition({x, y});
++    }
++
++    static inline bool _has_req   = false;
++    static inline int _req_yaw    = kNone;
++    static inline int _req_pitch  = kNone;
++    static inline int _req_speed  = 150;
++    static inline Phase _phase    = Phase::Idle;
++
++    int _yaw        = kNone;
++    int _pitch      = kNone;
++    int _speed      = 150;
++    int _yaw_span   = 0;
++    int _pitch_span = 0;
++    int _eye_x      = 0;
++    int _eye_y      = 0;
++    uint32_t _move_at = 0;
++    uint32_t _give_up = 0;
++};
++
++}  // namespace stackchan
+diff --git a/main/stackchan/modifiers/idle_expression.h b/main/stackchan/modifiers/idle_expression.h
+index 91395e8..637e73c 100644
+--- a/main/stackchan/modifiers/idle_expression.h
++++ b/main/stackchan/modifiers/idle_expression.h
+@@ -6,6 +6,7 @@
+ #pragma once
+ #include "../modifiable.h"
+ #include "../utils/random.h"
++#include "gaze_lead.h"
+ #include <smooth_ui_toolkit.hpp>
+ #include <hal/hal.h>
+ #include <cstdint>
+@@ -31,6 +32,11 @@ public:
+         }
+ 
+         uint32_t now = GetHAL().millis();
++        // stackchan-agent: 振り向きで目を先に動かしている間は、目を上書きしない
++        if (GazeLeadModifier::active()) {
++            _next_tick = now + 1500;
++            return;
++        }
+         if (now < _next_tick) {
+             return;
+         }
 diff --git a/main/stackchan/modifiers/idle_motion.h b/main/stackchan/modifiers/idle_motion.h
 index e756fa6..894fccd 100644
 --- a/main/stackchan/modifiers/idle_motion.h
@@ -239,6 +465,17 @@ index e756fa6..894fccd 100644
      void perform_idle_motion(Modifiable& stackchan)
      {
          auto& motion = stackchan.motion();
+diff --git a/main/stackchan/modifiers/modifiers.h b/main/stackchan/modifiers/modifiers.h
+index d7b4efb..a45ef35 100644
+--- a/main/stackchan/modifiers/modifiers.h
++++ b/main/stackchan/modifiers/modifiers.h
+@@ -11,5 +11,6 @@
+ #include "head_pet.h"
+ #include "idle_motion.h"
+ #include "idle_expression.h"
++#include "gaze_lead.h"
+ #include "dance.h"
+ #include "imu.h"
 diff --git a/main/stackchan/motion/servo.cpp b/main/stackchan/motion/servo.cpp
 index cfbefe0..a90ca6a 100644
 --- a/main/stackchan/motion/servo.cpp
