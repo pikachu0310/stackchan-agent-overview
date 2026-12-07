@@ -37,6 +37,11 @@ const tools = [
     inputSchema: { type: 'object', properties: { words: { type: 'string' }, date: { type: 'string' } } },
   },
   {
+    name: 'sleep', device: 'sleep',
+    description: '寝る・起きるの記録と、寝た時刻から起こす目覚まし。「おやすみ」「もう寝る」と言われたら bed: true。「明日は8時に起こして」「何時までに起こして」は wake_by に "08:00"（次に寝たとき1回だけ。寝てから7.5時間・昼12時・朝の予定の前、より早ければこれを使う）。何も入れなければ、いまの居場所・寝た時刻・起こす予定・最近の眠りを返す。止める・やめる機能はない（本人の決まり: ベッドから出るまで止めない）。',
+    inputSchema: { type: 'object', properties: { bed: { type: 'boolean' }, wake_by: { type: 'string' } } },
+  },
+  {
     name: 'set_alarm', device: 'alarm',
     description: '決めた時刻に声をかける（目覚まし・タイマー）。time は "07:30"（過ぎていれば明日）、date は "2026-12-08"（省略可）、in_minutes は何分後か。message は時間に読み上げる言葉（「おはよう、7時半だよ」など、話し言葉で）。返事があるまで 2 分ごとに 5 回まで言う。cancel に時刻か言葉を入れると消す。何も入れなければ一覧。',
     inputSchema: { type: 'object', properties: { time: { type: 'string' }, date: { type: 'string' }, in_minutes: { type: 'number' }, message: { type: 'string' }, cancel: { type: 'string' } } },

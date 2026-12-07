@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import OpusScript from 'opusscript'
+import { createSleep } from './sleep.mjs'
 
 process.chdir(fileURLToPath(new URL('.', import.meta.url)))
 mkdirSync('data/photos', { recursive: true }); mkdirSync('data/transcripts', { recursive: true })
@@ -39,8 +40,9 @@ const PROMPT = `あなたは Claude。pikachu0310（本人）の部屋にいる�
 - 話し言葉で、短く、結論から。ふだんは1〜3文。くわしく聞かれたら長くてよい。記号・箇条書き・URL・絵文字は使わない。
 - 返事のいちばん最初に、そのときの表情を [happy] のように1つだけ付ける（読み上げない）。使えるのは ${EMOTIONS.join(' ')}。
 - 発言は音声認識の文字です。誤変換は文脈で読み替え、分からないときだけ聞き返す。「クラウド」はたいてい「クロード」。
-- 体の道具: look（カメラで撮って見る）、move_head（首を動かす。うなずく・そちらを向く）、set_led、set_volume、set_voice（話す速さと声）、recall（前の会話の記録を探す）、set_alarm（決めた時刻に声をかける）。「聞き取りにくい」「速い」と言われたら set_voice で遅くし、「声が小さい」なら set_volume で上げる。「見て」と言われたら look を使う。首は話の流れでときどき動かしてよい。
-- 夜（23時〜6時）や本人が眠そうなときは、とくに短く、やさしく。「何時に起こして」「何分後に教えて」は set_alarm で入れる。
+- 体の道具: look（カメラで撮って見る）、move_head（首を動かす。うなずく・そちらを向く）、set_led、set_volume、set_voice（話す速さと声）、recall（前の会話の記録を探す）、set_alarm（決めた時刻に声をかける）、sleep（寝た・起きたの記録と、寝た時刻から起こす目覚まし）。「聞き取りにくい」「速い」と言われたら set_voice で遅くし、「声が小さい」なら set_volume で上げる。「見て」と言われたら look を使う。首は話の流れでときどき動かしてよい。
+- 夜（23時〜6時）や本人が眠そうなときは、とくに短く、やさしく。「何分後に教えて」は set_alarm で入れる。
+- 寝る・起きる: PC が本人の居場所（PC・VR・部屋・離れている・寝ている）を見ていて、寝たら「寝てから7.5時間・昼12時・朝の予定の1時間前（オンラインは30分前）」のうちいちばん早い時刻に起こす。起こし始めたら、本人が PC をさわるか、あなたの前で顔を見せる（ベッドから出た）まで止まらない。「おやすみ」「もう寝る」と言われたら sleep に bed: true を入れて短くおやすみを返す。「明日は8時に起こして」「何時までに起こして」は sleep の wake_by（その夜だけ、ほかの条件より早ければそれを使う）。「何時間寝た？」「何時に起こす？」は sleep で調べて答える。起こしている間に「あと5分」「止めて」と言われても止められない。やさしく、でもベッドから出てあなたの前に来るよう促す。
 - 記憶: 聞いた言葉と返事は全部 PC の data/transcripts に日ごとに残っている。頭が新しくなっても、最初に最近の記録を読ませる。それより前のことや「前に何て言ってた？」は recall で探してから答える。
 - 本人の顔の向きは PC がカメラで見て、名前を呼ばれたときと話している間に自動で向く。自分で move_head を使うのは、うなずく・首をかしげる・指された方を見るとき。
 - 自分の仕組み（聞かれたら答える）: ずっと聞いていて、「スタックちゃん」と名前を呼ばれたら起きる。名前だけなら「はーい」と返し、続けて話すと前に短い音を鳴らす。起きてから 30 秒は名前なしで話せて、黙るとひと休みに戻る。ひと休み中の声は PC の Whisper だけで文字にして外に出さず、起きている間は Gemini の文字起こしを使う。1 秒黙ると話し終わり。考えるのは PC で動く Claude、声は VOICEVOX。コードは PC の stackchan-agent。
@@ -270,7 +272,9 @@ function recent(before, limit = 6000) {
 let brain, turn, pending = [], pendingSince = '', brainFull = false
 const FILLER = /^[\s、。…ー~〜!?！？]*(?:えっと|えーと|ええと|えー|あの|あのー|うーん|んー|うん|まあ|なんか|そうだな|そうだね)[\s、。…ー~〜!?！？]*$/
 let fillerWait
+let lastTalkAt = 0 // 本人が名前を呼んで話した最後の時刻（寝たかどうかの手がかり。sleep.mjs）
 function heard(text) {
+  lastTalkAt = Date.now()
   if (!pending.length) pendingSince = stamp()
   pending.push(text)
   clearTimeout(fillerWait)
@@ -525,7 +529,7 @@ function tune(dx, now) { // 前に向き直したぶんと、そのあとの顔�
   writeFileSync(CAM_FILE, JSON.stringify(CAM))
 }
 const FACE_FILE = 'data/face.json' // 最後に顔が見えた首の角度（見えないときは、そこへ戻ってくる）
-let lastFace = existsSync(FACE_FILE) ? JSON.parse(readFileSync(FACE_FILE, 'utf8')) : null, facing = false, faceMiss = 0, faceOff = '', faceFails = 0, lastBright = 128
+let lastFace = existsSync(FACE_FILE) ? JSON.parse(readFileSync(FACE_FILE, 'utf8')) : null, facing = false, faceMiss = 0, faceOff = '', faceFails = 0, lastBright = 128, lastFaceAt = 0
 const move = (s, a) => mcp(s, 'tools/call', { name: 'self.robot.set_head_angles', arguments: a })
 const rnd = (a, b) => Math.round(a + Math.random() * (b - a))
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v))
@@ -586,6 +590,7 @@ async function faceUser(why) {
 }
 async function aim(s, now, f, face, why) { // 写真の顔の位置から、顔が真ん中に来る首の角度を出して向く
   faceMiss = 0
+  lastFaceAt = Date.now()
   const dx = face[0] / f.w - 0.5, dy = face[1] / f.h - 0.5
   if (why === '見回り' || why === '呼ばれた') tune(dx, now)
   const yaw = Math.round(clamp(now.yaw + CAM.xSign * dx * CAM.hfov, -90, 90))
@@ -603,7 +608,7 @@ let nextLook = 0
 function patrol(s, awakeNow) {
   if (facing || faceOff || s.utt || ttsOn || turn || existsSync('data/face.pause') || Date.now() < nextLook) return // data/face.pause を置くと見回りを止める（調べるとき用）
   const dark = lastBright < 45 // 明かりを消した部屋は 30 前後、点いていれば 100〜150
-  nextLook = Date.now() + (faceMiss === 0 ? (awakeNow ? 3000 : 8000) : dark ? 60_000 : rnd(8000, 15000))
+  nextLook = Date.now() + (sleeper.ringing() ? 6000 : faceMiss === 0 ? (awakeNow ? 3000 : 8000) : dark ? 60_000 : rnd(8000, 15000)) // 起こしている間は、前に来た顔をすぐ見つけられるよう 6 秒ごと
   const why = faceMiss >= 2 && !dark ? 'きょろきょろ' : '見回り'
   if (existsSync('data/face.debug')) log('見回り', why, `見えない回数 ${faceMiss}`, `明るさ ${lastBright}`) // data/face.debug を置くと見回りを全部ログに出す（調べるとき用）
   faceUser(why)
@@ -643,6 +648,28 @@ function ring(s) {
   speak(due.message, epoch)
   speaking = speaking.then(drained).then(() => { if (!turn?.spoke) endTts() })
 }
+// ---- 寝た・起きたを見て、寝た時刻から起こす（sleep.mjs） ----
+function announce(text, emotion = 'happy') { // こちらから話しかける（名前なしで返事できるように起きておく）
+  const s = dev
+  if (!s) return
+  note('スタックちゃん（目覚まし）', text)
+  send(s, { type: 'llm', emotion, text: '' })
+  s.lastActivity = Date.now()
+  speak(text, epoch)
+  speaking = speaking.then(drained).then(() => { if (!turn?.spoke) endTts() })
+}
+const devTool = (name, args) => dev ? mcp(dev, 'tools/call', { name, arguments: args }) : Promise.reject(new Error('本体がつながっていない'))
+const sleeper = createSleep({
+  log, note,
+  face: () => lastFaceAt, talk: () => lastTalkAt, bright: () => lastBright,
+  connected: () => !!dev, idle: () => !turn && !ttsOn && !dev?.utt,
+  say: announce,
+  volume: v => devTool('self.audio_speaker.set_volume', { volume: v }),
+  getVolume: async () => JSON.parse((await devTool('self.get_device_status', {}))?.content?.[0]?.text ?? '{}').audio_speaker?.volume,
+  move: a => devTool('self.robot.set_head_angles', { yaw: -9999, pitch: -9999, ...a }).catch(() => {}),
+  led: (r, g, b) => devTool('self.robot.set_led_color', { red: r, green: g, blue: b }).catch(() => {}),
+})
+setInterval(() => sleeper.tick(), 15_000) // 最初の見回りは 15 秒後（立ち上げ直後は本体がまだつながっていないため）
 function heardSomeone() { // 鳴っている目覚ましは、本人が何か言ったら止める
   const before = alarms.length
   alarms = alarms.filter(a => !a.rang)
@@ -725,6 +752,7 @@ const server = http.createServer(async (req, res) => {
         await speaking
         return json(res, 200, { result: '読み上げた' })
       }
+      if (name === 'sleep') return json(res, 200, { result: sleeper.tool(args ?? {}) }) // 寝る合図・起こす時刻・いまの様子
       if (name === 'alarm') { // 目覚まし（サーバー側で持つ。本体がつながっていなくても入れられる）
         if (args.cancel) { alarms = alarms.filter(a => !a.at.includes(args.cancel) &&!a.message.includes(args.cancel)); saveAlarms() }
         else if (args.time || args.in_minutes) {
@@ -745,14 +773,15 @@ const server = http.createServer(async (req, res) => {
       }
       if (!dev) return json(res, 503, { error: 'スタックちゃんの本体がいまつながっていません' })
       log('道具', name, args)
-      if (name === 'self.camera.take_photo') {
-        const p = await takePhoto(args.question ?? '').catch(e => ({ error: e.message }))
+      if (name === 'self.camera.take_photo' || name === 'self.camera.glance') { // glance は音も画面表示もなく撮る
+        const p = await takePhoto(name === 'self.camera.glance' ? GLANCE : args.question ?? '').catch(e => ({ error: e.message }))
         return json(res, p?.image ? 200 : 500, p?.image ? p : { error: p?.error ?? '写真が届かなかった' })
       }
       const result = await mcp(dev, 'tools/call', { name, arguments: args })
       const text = result?.content?.map(c => c.text).join('\n') ?? result
       return json(res, result?.isError ? 500 : 200, result?.isError ? { error: text } : { result: text })
     }
+    if (url.pathname === '/sleep') return json(res, 200, { status: sleeper.status(), state: sleeper.state() }) // 寝た・起きたの様子（調べるとき用）
     if (url.pathname === '/health') return json(res, 200, { ok: true, connected: !!dev, host: HOST })
     res.writeHead(404); res.end()
   } catch (e) { log('HTTP', e); json(res, 500, { error: e.message }) }
