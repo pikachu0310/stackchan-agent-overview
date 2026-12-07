@@ -2,6 +2,8 @@
 
 スタックちゃん（M5Stack StackChan K151）の会話の頭を、XiaoZhi のクラウドから PC の Claude に差し替えるサーバー。
 
+どう動いているかを図で見るなら [OVERVIEW.md](OVERVIEW.md)。この repo は pikachu の机の上で毎日動いているものをそのまま置いていて、ほかの PC でそのまま動く形には整えていない。
+
 - 聞く: Gemini の文字起こし（月の上限は通話 Claude と共有、`agents/discord/voice/data/gemini.json`）。だめなら手元の Whisper（127.0.0.1:2022）
 - 考える: `claude -p`（Opus）。体の道具（`tools.mjs`: カメラ・首・LED・音量・声・会話の記録さがし・目覚まし）と WebSearch を持つ
 - 話す: VOICEVOX（:50021、落ちていたら起動し直す）。声と速さは `data/voice.json`（ふだん ずんだもん・1.1 倍）。「ゆっくり話して」と言えば Claude が変える
@@ -19,6 +21,8 @@ node server.mjs
 `data/` に合言葉（token.txt）・ログ（stackchan.log）・写真・会話の記録（transcripts/）・目覚まし（alarms.json）・頼まれごと（inbox.md）が入る。`data/` はコミットしない。
 
 ## 本体のファームウェア
+
+`firmware/` の patch は、公式 repo（m5stack/StackChan、MIT License、Copyright (c) 2026 M5Stack Technology CO LTD）のファームウェアへの変更。
 
 公式 repo（m5stack/StackChan）の `firmware/sdkconfig.defaults.local` に次を書いてビルドし、USB で書き込む。
 
