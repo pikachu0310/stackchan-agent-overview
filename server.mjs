@@ -4,7 +4,7 @@
 import http from 'node:http'
 import { spawn } from 'node:child_process'
 import dgram from 'node:dgram'
-import { appendFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
 import { networkInterfaces } from 'node:os'
@@ -13,6 +13,8 @@ import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import OpusScript from 'opusscript'
 import { createSleep } from './sleep.mjs'
+import { createLights } from './lights.mjs'
+import { sleepPage } from './sleep-page.mjs'
 
 process.chdir(fileURLToPath(new URL('.', import.meta.url)))
 mkdirSync('data/photos', { recursive: true }); mkdirSync('data/transcripts', { recursive: true })
@@ -42,7 +44,7 @@ const PROMPT = `あなたは Claude。pikachu0310（本人）の部屋にいる�
 - 発言は音声認識の文字です。誤変換は文脈で読み替え、分からないときだけ聞き返す。「クラウド」はたいてい「クロード」。
 - 体の道具: look（カメラで撮って見る）、move_head（首を動かす。うなずく・そちらを向く）、set_led、set_volume、set_voice（話す速さと声）、recall（前の会話の記録を探す）、set_alarm（決めた時刻に声をかける）、sleep（寝た・起きたの記録と、寝た時刻から起こす目覚まし）。「聞き取りにくい」「速い」と言われたら set_voice で遅くし、「声が小さい」なら set_volume で上げる。「見て」と言われたら look を使う。首は話の流れでときどき動かしてよい。
 - 夜（23時〜6時）や本人が眠そうなときは、とくに短く、やさしく。「何分後に教えて」は set_alarm で入れる。
-- 寝る・起きる: PC が本人の居場所（PC・VR・部屋・離れている・寝ている）を見ていて、寝たら「寝てから7.5時間・昼12時・朝の予定の1時間前（オンラインは30分前）」のうちいちばん早い時刻に起こす。起こし始めたら、本人が PC をさわるか、あなたの前で顔を見せる（ベッドから出た）まで止まらない。「おやすみ」「もう寝る」と言われたら sleep に bed: true を入れて短くおやすみを返す。「明日は8時に起こして」「何時までに起こして」は sleep の wake_by（その夜だけ、ほかの条件より早ければそれを使う）。「何時間寝た？」「何時に起こす？」は sleep で調べて答える。起こしている間に「あと5分」「止めて」と言われても止められない。やさしく、でもベッドから出てあなたの前に来るよう促す。
+- 寝る・起きる: PC が本人の居場所（PC・VR・部屋・出かけている・寝ている）を見ていて、寝たら「寝てから7.5時間・昼12時（寝てから4.5時間はおく）・朝の予定の1時間前（オンラインは30分前）」のうちいちばん早い時刻に起こす。昼に寝ても普通の眠りとして数える。PC からも顔からも声からも30分離れて明かりがついていると、あなたが小さな声で「寝ちゃったのだ？」と聞くことがある。そのあとの「起きてるよ」などには短く返す（返事がなければ寝落ちとみなして、部屋の明かりがつながっていれば消す）。起こし始めたら、本人が PC をさわるか、あなたの前で顔を見せる（ベッドから出た）まで止まらない。「おやすみ」「もう寝る」と言われたら sleep に bed: true を入れて短くおやすみを返す。「明日は8時に起こして」「何時までに起こして」は sleep の wake_by（その夜だけ、ほかの条件より早ければそれを使う）。「何時間寝た？」「何時に起こす？」は sleep で調べて答える。起こしている間に「あと5分」「止めて」と言われても止められない。やさしく、でもベッドから出てあなたの前に来るよう促す。
 - 記憶: 聞いた言葉と返事は全部 PC の data/transcripts に日ごとに残っている。頭が新しくなっても、最初に最近の記録を読ませる。それより前のことや「前に何て言ってた？」は recall で探してから答える。
 - 本人の顔の向きは PC がカメラで見て、名前を呼ばれたときと話している間に自動で向く。自分で move_head を使うのは、うなずく・首をかしげる・指された方を見るとき。
 - 自分の仕組み（聞かれたら答える）: ずっと聞いていて、「スタックちゃん」と名前を呼ばれたら起きる。名前だけなら「はーい」と返し、続けて話すと前に短い音を鳴らす。起きてから 30 秒は名前なしで話せて、黙るとひと休みに戻る。ひと休み中の声は PC の Whisper だけで文字にして外に出さず、起きている間は Gemini の文字起こしを使う。1 秒黙ると話し終わり。考えるのは PC で動く Claude、声は VOICEVOX。コードは PC の stackchan-agent。
@@ -433,6 +435,16 @@ const CHIME = (() => {
   samples.forEach((v, i) => pcm.writeInt16LE(Math.round(v * 32767), i * 2))
   return pcm
 })()
+// 目覚ましの音（ピピピピッ、を 2 回）。声だけより、寝ている耳に届きやすい
+const BEEP = (() => {
+  const out = []
+  const tone = (hz, ms, vol) => { const n = OUT_RATE * ms / 1000; for (let i = 0; i < n; i++) out.push(Math.sin(2 * Math.PI * hz * i / OUT_RATE) * vol * Math.min(1, i / 120, (n - i) / 240)) }
+  const gap = ms => { for (let i = 0; i < OUT_RATE * ms / 1000; i++) out.push(0) }
+  for (let r = 0; r < 2; r++) { for (let k = 0; k < 4; k++) { tone(2000, 90, 0.7); gap(70) } gap(400) }
+  const pcm = Buffer.alloc(out.length * 2)
+  out.forEach((v, i) => pcm.writeInt16LE(Math.round(v * 32767), i * 2))
+  return pcm
+})()
 function ack(text) {
   const at = epoch
   if (dev) send(dev, { type: 'llm', emotion: 'happy', text: '' })
@@ -529,7 +541,18 @@ function tune(dx, now) { // 前に向き直したぶんと、そのあとの顔�
   writeFileSync(CAM_FILE, JSON.stringify(CAM))
 }
 const FACE_FILE = 'data/face.json' // 最後に顔が見えた首の角度（見えないときは、そこへ戻ってくる）
-let lastFace = existsSync(FACE_FILE) ? JSON.parse(readFileSync(FACE_FILE, 'utf8')) : null, facing = false, faceMiss = 0, faceOff = '', faceFails = 0, lastBright = 128, lastFaceAt = 0
+let lastFace = existsSync(FACE_FILE) ? JSON.parse(readFileSync(FACE_FILE, 'utf8')) : null, facing = false, faceMiss = 0, faceOff = '', faceFails = 0, lastBright = 128, lastFaceAt = 0, lastSureFaceAt = 0
+// 暗い部屋で顔が見えたときは、写真と一緒に残す（夜に顔でないものを顔と取っていないか、あとで確かめる。新しい 30 枚まで）
+function darkFace(f, face) {
+  try {
+    const at = stamp().replace(/[: ]/g, '-')
+    appendFileSync('data/face-dark.log', `${stamp()} 明るさ ${f.bright} 顔 ${face.join(',')}${sleeper.ringing() ? ' 起こしている' : ''}
+`)
+    mkdirSync('data/face-dark', { recursive: true })
+    copyFileSync('data/glance.jpg', `data/face-dark/${at}.jpg`)
+    for (const old of readdirSync('data/face-dark').sort().slice(0, -30)) unlinkSync(`data/face-dark/${old}`)
+  } catch (e) { log('暗い部屋の顔', e.message) }
+}
 const move = (s, a) => mcp(s, 'tools/call', { name: 'self.robot.set_head_angles', arguments: a })
 const rnd = (a, b) => Math.round(a + Math.random() * (b - a))
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v))
@@ -590,7 +613,9 @@ async function faceUser(why) {
 }
 async function aim(s, now, f, face, why) { // 写真の顔の位置から、顔が真ん中に来る首の角度を出して向く
   faceMiss = 0
+  if ((face[3] ?? 0) >= 0.85 || Date.now() - lastFaceAt < 20_000) lastSureFaceAt = Date.now() // はっきり見えたか、続けて 2 回見えた（目覚ましを止めるのはこちら）
   lastFaceAt = Date.now()
+  if (f.bright < 45) darkFace(f, face)
   const dx = face[0] / f.w - 0.5, dy = face[1] / f.h - 0.5
   if (why === '見回り' || why === '呼ばれた') tune(dx, now)
   const yaw = Math.round(clamp(now.yaw + CAM.xSign * dx * CAM.hfov, -90, 90))
@@ -649,23 +674,39 @@ function ring(s) {
   speaking = speaking.then(drained).then(() => { if (!turn?.spoke) endTts() })
 }
 // ---- 寝た・起きたを見て、寝た時刻から起こす（sleep.mjs） ----
-function announce(text, emotion = 'happy') { // こちらから話しかける（名前なしで返事できるように起きておく）
+// こちらから話しかける（名前なしで返事できるように起きておく）。beep で目覚ましの音を先に鳴らす。volume でその間だけ音量を変える
+async function announce(text, emotion = 'happy', { beep, volume } = {}) {
   const s = dev
   if (!s) return
-  note('スタックちゃん（目覚まし）', text)
+  note(beep ? 'スタックちゃん（目覚まし）' : 'スタックちゃん', text)
+  let v0
+  if (volume !== undefined) { v0 = await getVolume().catch(() => undefined); await devTool('self.audio_speaker.set_volume', { volume }).catch(() => {}) }
+  if (dev !== s) return
   send(s, { type: 'llm', emotion, text: '' })
   s.lastActivity = Date.now()
-  speak(text, epoch)
-  speaking = speaking.then(drained).then(() => { if (!turn?.spoke) endTts() })
+  const at = epoch
+  if (beep) play(Promise.resolve(BEEP), '', at)
+  speak(text, at)
+  speaking = speaking.then(drained).then(() => {
+    if (!turn?.spoke) endTts()
+    if (v0 !== undefined) devTool('self.audio_speaker.set_volume', { volume: v0 }).catch(() => {})
+  })
 }
+const isLocal = a => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(a)
+const nearby = a => { a = String(a).replace(/^::ffff:/, ''); return isLocal(a) || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(a) || /^fd7a:115c:a1e0:/i.test(a) } // この PC・家の LAN・Tailscale
+const PHONE_KEY = existsSync('data/phone.key') ? readFileSync('data/phone.key', 'utf8').trim() : (() => { const k = randomBytes(12).toString('hex'); writeFileSync('data/phone.key', k); return k })()
 const devTool = (name, args) => dev ? mcp(dev, 'tools/call', { name, arguments: args }) : Promise.reject(new Error('本体がつながっていない'))
+const deviceStatus = async () => { const d = JSON.parse((await devTool('self.get_device_status', {}))?.content?.[0]?.text ?? '{}'); return { volume: d.audio_speaker?.volume, brightness: d.screen?.brightness } }
+const getVolume = async () => (await deviceStatus()).volume
+const lights = createLights({ log }) // 部屋の明かり（SwitchBot。data/switchbot.json がなければ何もしない）
 const sleeper = createSleep({
-  log, note,
-  face: () => lastFaceAt, talk: () => lastTalkAt, bright: () => lastBright,
+  log, note, lights,
+  face: () => lastFaceAt, faceSure: () => lastSureFaceAt, talk: () => lastTalkAt, bright: () => lastBright,
   connected: () => !!dev, idle: () => !turn && !ttsOn && !dev?.utt,
   say: announce,
   volume: v => devTool('self.audio_speaker.set_volume', { volume: v }),
-  getVolume: async () => JSON.parse((await devTool('self.get_device_status', {}))?.content?.[0]?.text ?? '{}').audio_speaker?.volume,
+  getStatus: deviceStatus,
+  screen: b => devTool('self.screen.set_brightness', { brightness: b }).catch(() => {}),
   move: a => devTool('self.robot.set_head_angles', { yaw: -9999, pitch: -9999, ...a }).catch(() => {}),
   led: (r, g, b) => devTool('self.robot.set_led_color', { red: r, green: g, blue: b }).catch(() => {}),
 })
@@ -781,7 +822,27 @@ const server = http.createServer(async (req, res) => {
       const text = result?.content?.map(c => c.text).join('\n') ?? result
       return json(res, result?.isError ? 500 : 200, result?.isError ? { error: text } : { result: text })
     }
-    if (url.pathname === '/sleep') return json(res, 200, { status: sleeper.status(), state: sleeper.state() }) // 寝た・起きたの様子（調べるとき用）
+    // 眠りのページとスマホから。この PC・家の LAN・Tailscale からだけ受け、PC の外からは data/phone.key の合言葉（?k=）が要る
+    if (url.pathname === '/phone' || url.pathname.startsWith('/sleep')) {
+      const from = req.socket.remoteAddress
+      if (!nearby(from) || !isLocal(from) && url.searchParams.get('k') !== PHONE_KEY) return json(res, 403, { error: 'forbidden' })
+      if (url.pathname === '/phone') return json(res, 200, { result: sleeper.phone(url.searchParams.get('e')) }) // iPhone のショートカットから e=home|away|bed
+      if (url.pathname === '/sleep') return json(res, 200, { status: sleeper.status(), state: sleeper.state() }) // 調べるとき用
+      if (url.pathname === '/sleep/view') {
+        const ts = Object.values(networkInterfaces()).flat().find(a => a.family === 'IPv4' && /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(a.address))?.address
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+        return res.end(sleepPage(sleeper.view(), { key: PHONE_KEY, local: isLocal(from), base: ts && `http://${ts}:${PORT}` }))
+      }
+      if (url.pathname === '/sleep/do' && req.method === 'POST') {
+        const a = JSON.parse((await body(req)).toString() || '{}')
+        if (a.action === 'bed') return json(res, 200, { result: sleeper.tool({ bed: true }) })
+        if (a.action === 'wake_by') return json(res, 200, { result: sleeper.tool({ wake_by: String(a.wake_by ?? '') }) })
+        if (a.action === 'test') return json(res, 200, { result: dev ? await sleeper.test() : '本体がつながっていない' })
+        if (a.action === 'light_on') return json(res, 200, { result: await lights.on(100, 4000) ? 'つけた' : lights.status() })
+        if (a.action === 'light_off') return json(res, 200, { result: await lights.off() ? '消した' : lights.status() })
+        return json(res, 400, { error: 'action が分からない' })
+      }
+    }
     if (url.pathname === '/health') return json(res, 200, { ok: true, connected: !!dev, host: HOST })
     res.writeHead(404); res.end()
   } catch (e) { log('HTTP', e); json(res, 500, { error: e.message }) }
