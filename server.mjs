@@ -133,10 +133,24 @@ function hear(s, data) {
   try { pcm = Buffer.from(s.decoder.decode(data)) } catch { return }
   for (let o = 0; o + 640 <= pcm.length; o += 640) frame(s, pcm.subarray(o, o + 640))
 }
+// 部屋の物音に合わせたしきい値。直近 5 秒の音の大きさの下から 2 割の所を物音とみなし、その 1.5 倍を声とする（LOUD より下げない）。
+// 暖房などで物音が LOUD を少し超えると話の終わりが分からず、28 秒ずつの塊になって名前が聞き取れなかった（12/7 夕方）
+function threshold(s, rms) {
+  const h = s.levels ??= []
+  h.push(rms); if (h.length > 250) h.shift()
+  s.levelTick = (s.levelTick ?? 0) + 1
+  if (s.levelTick % 25 === 1) {
+    s.floor = [...h].sort((x, y) => x - y)[Math.floor(h.length * 0.2)]
+    const loud = Math.round(Math.max(LOUD, s.floor * 1.5)), was = s.loud ?? LOUD
+    if (Math.abs(loud - was) > 40) log('しきい値', `${was} → ${loud}（物音 ${Math.round(s.floor)}）`)
+    s.loud = loud
+  }
+  return s.loud ?? LOUD
+}
 function frame(s, b) {
   let power = 0
   for (let i = 0; i < b.length; i += 2) power += b.readInt16LE(i) ** 2
-  const rms = Math.sqrt(power / (b.length / 2)), loud = rms > LOUD
+  const rms = Math.sqrt(power / (b.length / 2)), loud = rms > threshold(s, rms)
   if (!s.utt) {
     s.pre.push(b); if (s.pre.length > PREROLL) s.pre.shift()
     if (!loud) return
