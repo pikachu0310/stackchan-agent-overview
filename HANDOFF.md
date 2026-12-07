@@ -103,11 +103,9 @@ Wi‑Fi は、スマホのアプリ「StackChan World」（M5Stack のアカウ�
 4. 本体に「Look for me in the app to start setup.」と ID（MAC）が出る。アプリで本体を見つけ、実家の Wi‑Fi の名前とパスワードを入れる。
 5. 本体に「Done! Reboot in …s.」と出て再起動し、実家の Wi‑Fi につながる。「Connect Failed. Try again?」ならパスワードか Wi‑Fi を見直す。
 
-- **12/8 に実家で試したら、StackChan World は「Ready to Configure ~」のあと「Could not process pairing models」で止まった。** 自分で焼いたファームは、アプリとの握手の合言葉が公開版の仮の値（`hi-stack-chan`、`main/hal/utils/secret_logic/secret_logic.cpp`）なので、公式アプリに本物と認められないためと見ている（推測）。本体の側は握手なしで Wi‑Fi を受け取る（`main/hal/hal_ble.cpp` の `setWifi`）ので、汎用の Bluetooth アプリ **nRF Connect** から直接渡せる:
-  1. 本体を「Look for me in the app…」の画面にし、StackChan World は完全に閉じる。
-  2. nRF Connect で「StackChan」に接続（本体は「Ready to Configure ~」になる）。Android は先に MTU を 247 に上げる。
-  3. サービス `e2e5e5ff-1234-5678-1234-56789abcdef0` の特性 `e2e5e5e3-1234-5678-1234-56789abcdef0` に、文字列（UTF-8）で `{"cmd":"setWifi","data":{"ssid":"<Wi‑Fi名>","password":"<パスワード>"}}` を書き込む。
-  4. 本体が「Verifying...」→「Done! Reboot in …s.」になれば完了。
+- **12/8 に実家で試したら、StackChan World は「Ready to Configure ~」のあと「Could not process pairing models」で止まった。** 自分で焼いたファームは、アプリとの握手の合言葉が公開版の仮の値（`hi-stack-chan`、`main/hal/utils/secret_logic/secret_logic.cpp`）なので、公式アプリに本物と認められないためと見ている（推測）。本体の側は握手なしで Wi‑Fi を受け取る（`main/hal/hal_ble.cpp` の `setWifi`）ので、アプリを通さずに渡す。
+  - **かんたんな道: `tools/wifi-setup.html`**（Web Bluetooth のページ）。本体を「Look for me in the app…」の画面にし、StackChan World を閉じてから、Bluetooth のある PC か Android の Chrome / Edge でこのファイルを開く（開けないときは server.mjs を動かして `http://localhost:8003/wifi`）。Wi‑Fi の名前とパスワードを入れて「本体を選んで送る」→ 一覧の「StackChan」を選ぶ。本体が「Verifying...」→「Done! Reboot in …s.」になれば完了。
+  - 予備の道: nRF Connect で「StackChan」に接続し、サービス `e2e5e5ff-1234-5678-1234-56789abcdef0` の特性 `e2e5e5e3-1234-5678-1234-56789abcdef0` に、文字列で `{"cmd":"setWifi","data":{"ssid":"<Wi‑Fi名>","password":"<パスワード>"}}` を書き込む（Android は先に MTU を 247 に）。
 - ESP32-S3 は 2.4GHz の Wi‑Fi にしかつながらない。5GHz だけの Wi‑Fi は選べない。
 - SETUP → Account →「Unbind & Reset」は押さない（設定が消える）。
 - ここはファームのコードを読んで書いた（`main/apps/app_setup/workers/connectivity.cpp`、`main/hal/hal_network.cpp`）。実家の本体ではまだ試していない。

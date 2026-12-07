@@ -864,6 +864,10 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (url.pathname === '/health') return json(res, 200, { ok: true, connected: !!dev, host: HOST })
+    if (url.pathname === '/wifi') { // 本体に Wi-Fi を Bluetooth で渡すページ。Web Bluetooth は localhost なら使える
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      return res.end(readFileSync(new URL('./tools/wifi-setup.html', import.meta.url)))
+    }
     res.writeHead(404); res.end()
   } catch (e) { log('HTTP', e); json(res, 500, { error: e.message }) }
 })

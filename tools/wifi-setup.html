@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>スタックちゃんに Wi-Fi を渡す</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 30rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; }
+  label { display: block; margin-top: 1rem; font-weight: bold; }
+  input { width: 100%; font-size: 1.1rem; padding: .4rem; box-sizing: border-box; }
+  button { margin-top: 1.5rem; font-size: 1.2rem; padding: .6rem 1.2rem; width: 100%; }
+  #log { margin-top: 1.5rem; white-space: pre-wrap; background: #f4f4f4; padding: .8rem; border-radius: .4rem; min-height: 3rem; }
+  .note { color: #555; font-size: .9rem; }
+</style>
+</head>
+<body>
+<h1>スタックちゃんに Wi-Fi を渡す</h1>
+<p class="note">本体を「Look for me in the app…」の画面にして、StackChan World アプリは閉じておく。Chrome か Edge で開く（Bluetooth のある PC か Android）。</p>
+
+<label for="ssid">Wi-Fi の名前（2.4GHz のほう）</label>
+<input id="ssid" autocomplete="off">
+<label for="pass">パスワード</label>
+<input id="pass" type="password" autocomplete="off">
+
+<button id="go">本体を選んで送る</button>
+<div id="log"></div>
+
+<script>
+// 本体ファーム main/hal/utils/bleprph/bleprph.h と main/hal/hal_ble.cpp の WifiConfigServer に合わせている。
+const SVC = 'e2e5e5e0-1234-5678-1234-56789abcdef0';      // 普段
+const SVC_SETUP = 'e2e5e5ff-1234-5678-1234-56789abcdef0'; // Wi-Fi 設定の画面のとき
+const CHR_CONFIG = 'e2e5e5e3-1234-5678-1234-56789abcdef0';
+
+const logEl = document.getElementById('log');
+const log = (s) => { logEl.textContent += s + '\n'; };
+
+// 本体の通知は、長いと 10 バイトの頭（AA 55 C3 01, 番号, 総数, 全長）を付けて分けて届く。
+let parts = null;
+function onNotify(ev) {
+  const b = new Uint8Array(ev.target.value.buffer);
+  let text;
+  if (b.length > 10 && b[0] === 0xAA && b[1] === 0x55 && b[2] === 0xC3 && b[3] === 1) {
+    const idx = (b[4] << 8) | b[5], total = (b[6] << 8) | b[7];
+    if (idx === 0) parts = [];
+    if (!parts) return;
+    parts.push(b.slice(10));
+    if (idx + 1 < total) return;
+    const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let o = 0; for (const p of parts) { all.set(p, o); o += p.length; }
+    parts = null;
+    text = new TextDecoder().decode(all);
+  } else {
+    text = new TextDecoder().decode(b);
+  }
+  let msg;
+  try { msg = JSON.parse(text); } catch { log('本体から: ' + text); return; }
+  const st = msg?.data?.state;
+  if (st === 'wifiConnecting') log('本体が Wi-Fi につないでいる…');
+  else if (st === 'wifiConnected') log('つながった。本体は数秒後に自分で再起動する。このページは閉じてよい。');
+  else if (st === 'wifiConnectFailed') log('つながらなかった: ' + (msg.data.errorMessage || msg.data.errorCode || '') + '\nWi-Fi の名前とパスワードを見直して、もう一度押す。');
+  else log('本体から: ' + text);
+}
+
+document.getElementById('go').onclick = async () => {
+  logEl.textContent = '';
+  const ssid = document.getElementById('ssid').value;
+  const password = document.getElementById('pass').value;
+  if (!ssid) { log('Wi-Fi の名前を入れてください。'); return; }
+  if (!navigator.bluetooth) { log('このブラウザは Bluetooth に対応していない。PC か Android の Chrome / Edge で開いてください。'); return; }
+  try {
+    const dev = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: 'StackChan' }, { services: [SVC_SETUP] }, { services: [SVC] }],
+      optionalServices: [SVC, SVC_SETUP],
+    });
+    log('つないでいる: ' + (dev.name || '本体'));
+    const gatt = await dev.gatt.connect();
+    let svc;
+    try { svc = await gatt.getPrimaryService(SVC_SETUP); }
+    catch { svc = await gatt.getPrimaryService(SVC); }
+    const chr = await svc.getCharacteristic(CHR_CONFIG);
+    try { await chr.startNotifications(); chr.addEventListener('characteristicvaluechanged', onNotify); }
+    catch { log('（本体からの返事は受け取れない。本体の画面で確かめる）'); }
+    const body = JSON.stringify({ cmd: 'setWifi', data: { ssid, password } });
+    await chr.writeValueWithResponse(new TextEncoder().encode(body));
+    log('送った。本体の画面が「Verifying...」→「Done!」になるのを待つ。');
+  } catch (e) {
+    log('止まった: ' + e.message);
+  }
+};
+</script>
+</body>
+</html>
