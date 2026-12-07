@@ -94,9 +94,19 @@ server.mjs（Node、:8003）
 
 ### 本体を実家の Wi‑Fi につなぐ
 
-- 本体の Setup の Wi‑Fi の設定から、実家の Wi‑Fi を入れる（画面に従う。この手順は家では確かめていない）。
-- 本体は `stackchan-agent.local` を mDNS で探す。答えるのは server.mjs 自身。なので、同じ LAN で server.mjs が動いていれば、IP を書き換えなくてよい。
-- 家と実家の両方でサーバーを動かしても、LAN が別なのでぶつからない。
+Wi‑Fi は、スマホのアプリ「StackChan World」（M5Stack のアカウントでログイン）から Bluetooth で本体に渡す。本体は、家の Wi‑Fi を覚えたまま実家の Wi‑Fi を足す（10 個まで覚える）。家に戻れば、そのまま家の Wi‑Fi につながる。
+
+1. 先に実家の PC でサーバーを動かしておく（つながったらすぐ `stackchan-agent.local` に問い合わせるため。後からでも、本体は問い合わせを繰り返すのでつながる）。
+2. 本体の電源を入れる。覚えている Wi‑Fi に約 60 秒つながらないと、本体は自分で再起動して「APP SETUP」の画面になる。
+   - 待たずに入るなら、本体のメニューの SETUP → Wi‑Fi → Change Wi‑Fi。
+3. 画面の QR から StackChan World を入れ、M5Stack のアカウントでログインする。本体の「Next」を押す。
+4. 本体に「Look for me in the app to start setup.」と ID（MAC）が出る。アプリで本体を見つけ、実家の Wi‑Fi の名前とパスワードを入れる。
+5. 本体に「Done! Reboot in …s.」と出て再起動し、実家の Wi‑Fi につながる。「Connect Failed. Try again?」ならパスワードか Wi‑Fi を見直す。
+
+- ESP32-S3 は 2.4GHz の Wi‑Fi にしかつながらない。5GHz だけの Wi‑Fi は選べない。
+- SETUP → Account →「Unbind & Reset」は押さない（設定が消える）。
+- ここはファームのコードを読んで書いた（`main/apps/app_setup/workers/connectivity.cpp`、`main/hal/hal_network.cpp`）。実家の本体ではまだ試していない。
+- 本体は `stackchan-agent.local` を mDNS で探し、答えるのは server.mjs 自身。同じ LAN で server.mjs が動いていれば、IP を書き換えなくてよい。家と実家の両方でサーバーを動かしても、LAN が別なのでぶつからない。
 
 ### 家の PC と同じでなくなるもの
 
