@@ -34,8 +34,9 @@ const GEMINI_SEC = 15 * 3600, USED = 'C:/Users/pikac/agents/discord/voice/data/g
 // 通話は閉じずにずっと聞く。最後のやり取りから AWAKE の間は何を話しても答える（Gemini で聞く）。
 // それを過ぎたら、この PC の Whisper で聞き流し、「スタックちゃん」と呼ばれたときだけ答える（音は PC の外に出ない）
 const AWAKE = 30_000
-const NAME_RE = /ス[タダパバ]ッ?[クフグプ]|[スズ].ッ?[クフグプ]ちゃん|すたっく|stack|ｽﾀｯｸ/i // 聞き違い（スパック・スタッフ・ズタックちゃん）も拾う
-const NAME_RE_ALL = /(?:ス[タダパバ]ッ?[クフグプ]|すたっく|stack|ｽﾀｯｸ)(?:ちゃん|チャン)?|[スズ].ッ?[クフグプ](?:ちゃん|チャン)/gi // 名前だけの呼びかけを見分ける
+const ALIKE = '(?:[スズサさ][タダツつ]?ッ?|パッ)[クカかく](?:ちゃん|チャン|じゃん|ジャン)' // 部屋がうるさいときの聞き違い（サクちゃん・サッカちゃん・さつかちゃん・スタッカちゃん・パックジャン。12/7 夕方）
+const NAME_RE = new RegExp(`ス[タダパバ]ッ?[クフグプ]|[スズ].ッ?[クフグプ]ちゃん|すたっく|stack|ｽﾀｯｸ|${ALIKE}`, 'i') // 聞き違い（スパック・スタッフ・ズタックちゃん）も拾う
+const NAME_RE_ALL = new RegExp(`(?:ス[タダパバ]ッ?[クフグプ]|すたっく|stack|ｽﾀｯｸ)(?:ちゃん|チャン)?|[スズ].ッ?[クフグプ](?:ちゃん|チャン)|${ALIKE}`, 'gi') // 名前だけの呼びかけを見分ける
 const BRAIN_MAX = 80_000 // 頭の文脈がこのトークン数を超えたら、記録を読ませた新しい頭に替える（忘れはしない。12/7 本人「それまでの会話を忘れるのは…消さないでほしい」）
 const EMOTIONS = ['neutral', 'happy', 'laughing', 'angry', 'sad', 'crying', 'sleepy', 'doubtful']
 const PROMPT = `あなたは Claude。pikachu0310（本人）の部屋にいる小さなロボット「スタックちゃん」の体に入って、本人と声で話しています。返事はそのまま音声で読み上げられます。
@@ -178,7 +179,7 @@ function endUtterance(s) {
     let text = live ? await live.end().catch(e => { log('Google の聞き取り', e.message); return null }) : null
     if (text == null) text = await transcribeLocal(audio).catch(e => { log('この PC の聞き取りも失敗', e.message); return '' })
     const asleep = !u.awake && !awake(s)
-    if (asleep && !NAME_RE.test(text)) { if (text) { log('聞き流した', JSON.stringify(text)); note('（聞き流し）', text) }; return }
+    if (asleep && !NAME_RE.test(text)) { if (text) { log('聞き流した', JSON.stringify(text), `peak=${Math.round(u.peak)}`); note('（聞き流し）', text) }; return }
     if (!text) return // 言葉にならない音では起きている時間を延ばさない
     s.lastActivity = Date.now()
     log('聞いた', JSON.stringify(text), `peak=${Math.round(u.peak)}`)
