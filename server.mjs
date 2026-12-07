@@ -432,16 +432,19 @@ function play(audio, text, at) { // 24kHz の PCM を 60ms ずつ Opus にして
     }
     if (text) send(s, { type: 'tts', state: 'sentence_start', text })
     if (playEnd < Date.now()) playEnd = Date.now()
-    const n = Math.ceil(pcm.length / 2 / FRAME)
+    const n = Math.ceil(pcm.length / 2 / FRAME), t0 = Date.now()
+    let late = 0 // 送るのが鳴らす時刻より遅れた最大（ms）。遅れると本体の手持ちが尽きて声が途切れる
     for (let i = 0; i < n; i++) {
       if (at !== epoch || dev !== s) return
       let f = pcm.subarray(i * FRAME * 2, (i + 1) * FRAME * 2)
       if (f.length < FRAME * 2) f = Buffer.concat([f, Buffer.alloc(FRAME * 2 - f.length)])
+      late = Math.max(late, Date.now() - playEnd)
       if (s.ws.readyState === 1) s.ws.send(Buffer.from(encoder.encode(f, FRAME)))
       playEnd += 60
       const wait = playEnd - AHEAD * 60 - Date.now() // 本体の手持ちが AHEAD 枚を超えないように待つ
       if (wait > 0) await delay(wait)
     }
+    if (process.env.TTS_DEBUG || late > 200) log('声の送り', `${n} 枚（${(n * 0.06).toFixed(1)} 秒分）を ${((Date.now() - t0) / 1000).toFixed(1)} 秒で送った。遅れ最大 ${late}ms、送り待ち ${s.ws.bufferedAmount}B`)
   }).catch(e => { log('話す', e.message); voicevoxUp() })
 }
 // 名前を呼ばれた合図。text があれば声で（「はーい」）、なければ短い音（ピコン）。鳴らし終えたらすぐ聞く側に戻る
