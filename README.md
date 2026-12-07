@@ -117,21 +117,16 @@ Claude が使える体の道具:
 ```mermaid
 stateDiagram-v2
   state "起きている" as awake
-  state "寝たか聞く<br>明かりを少し落とし、小さな声で<br>「寝ちゃったのだ？」" as ask
+  state "寝たか聞く<br>明かりを少し落とし、小さな声で「寝ちゃったのだ？」" as ask
   state "寝ている" as sleep
-  state "起こしている" as ring
-  state "二度寝の見張り（30 分）" as watch
-
-  awake --> sleep: 「おやすみ」から 15 分戻らない<br>（明かりを落として消す）
-  awake --> sleep: 暗い部屋で 30 分戻らない
-  awake --> ask: 明かりがついたまま 30 分戻らない
-  ask --> awake: 3 分のうちに名前を呼ぶ・PC をさわる
+  awake --> sleep: 「おやすみ」から 15 分（明かりを落として消す）
+  awake --> sleep: 暗い部屋で 30 分
+  awake --> ask: 明かりがついたまま 30 分
+  ask --> awake: 3 分のうちに返事
   ask --> sleep: 返事がない（寝落ち。明かりを消す）
-  sleep --> ring: 起こす時刻<br>（15 分前から明かりを朝日のように上げる）
-  ring --> watch: PC をさわる・カメラに顔を見せる
-  watch --> awake: どこかに戻ってきた
-  watch --> ring: 20 分どこにも戻らない
 ```
+
+（「◯分」は、PC・顔・声のどれにも戻らなかった時間）
 
 - 「戻る」は、PC をさわる・カメラに顔が写る・名前を呼ぶ、のどれか。
 - 時間帯は見ない。昼に寝ても、普通の眠りとして数える。
@@ -156,6 +151,20 @@ stateDiagram-v2
 
 ### 起こし方
 
+```mermaid
+stateDiagram-v2
+  direction LR
+  state "寝ている" as sleep
+  state "起こしている" as ring
+  state "二度寝の見張り<br>（30 分）" as watch
+  state "起きた" as up
+  sleep --> ring: 起こす時刻
+  ring --> watch: PC をさわる<br>顔を見せる
+  watch --> up: どこかに戻る
+  watch --> ring: 20 分戻らない
+```
+
+- 起こす 15 分前から、部屋の明かりを朝日のように少しずつ上げる。
 - ピピピという音とずんだもんの声で 45 秒ごとに呼び、音量をだんだん上げる。部屋の明かりを最大にする。
 - スタックちゃんは PC の机にあり、ベッドからは届かない。止まるのは、**PC をさわるか、スタックちゃんの前で顔を見せたときだけ**。つまり、ベッドから出ないと止まらない。
 - 暗い部屋でもカメラに顔が写るように、画面を最大の明るさにして顔を照らす。
