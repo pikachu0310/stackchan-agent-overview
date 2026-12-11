@@ -6,8 +6,11 @@
 // スタックちゃんは PC の机にあってベッドから届かないので、「PC をさわる」か「スタックちゃんの前で顔を見せる」をベッドから出たとみなす。
 //
 // 手がかり:
-// - PC: ActivityWatch の afk（キーボード・マウスを 3 分さわらないと afk）。afk の始まり = 最後にさわった時刻
-// - VR: VRChat.exe か vrserver.exe が動いていれば VR 中（寝てはいない。「おやすみ」と言えば VR のままでも寝たとみなす）
+// - PC: 本人の状態の見張り（noctiluca の presence.py の now.json）の「本人が手で触った最後の時刻」。3 分さわらないと離れた。
+//   AI（windows-mcp・Codex・キーを送るスクリプト）が送った操作は数えない（12/11 07:56、AI のキー操作で目覚ましが止まった）。
+//   now.json が 2 分より古いときだけ ActivityWatch の afk に戻る（こちらは AI の操作も本人と数えてしまう）
+// - VR: 同じ now.json の vr（VRChat を VR で動かしている・SteamVR・Virtual Desktop がつながっている）。寝てはいない。
+//   「おやすみ」と言えば VR のままでも寝たとみなす。デスクトップの VRChat（AI のワールドの試験など）は VR に数えない
 // - 部屋: スタックちゃんのカメラで顔が見えた・名前を呼んで話した時刻（server.mjs から受け取る）
 // - 暗さ: カメラの明るさ（明かりを消した部屋は 30 前後）
 // - スマホ: iPhone のショートカットから /phone?e=home|away|bed（家に着いた・家を出た・睡眠モードになった）。なくても動く
@@ -53,9 +56,23 @@ export function wakeTime(onset, event, wakeBy) {
   return c.reduce((a, b) => (b.at < a.at ? b : a))
 }
 
-// ActivityWatch の afk。{ afk, since } か、読めなければ null
+// 本人の状態の見張り（presence.py）の最新。2 分より古いか読めなければ null
+const PRESENCE_NOW = 'C:/Users/pikac/.noctiluca/presence/now.json'
+function readPresence() {
+  try {
+    const p = JSON.parse(readFileSync(PRESENCE_NOW, 'utf8'))
+    return p?.pc && Date.now() - Date.parse(p.at) < 120e3 ? p : null
+  } catch { return null }
+}
+
+// PC から離れているか。{ afk, since }（afk なら最後にさわった時刻、そうでなければ戻ってきた時刻）か、読めなければ null
 let awBucket
 async function readAfk() {
+  const p = readPresence()
+  if (p?.pc.human_last) {
+    const last = p.pc.human_last * 1000, afk = Date.now() - last >= 3 * MIN
+    return { afk, since: afk ? last : (p.pc.streak_start ?? p.pc.human_last) * 1000 }
+  }
   try {
     awBucket ??= Object.keys(await (await fetch('http://127.0.0.1:5600/api/0/buckets/', { signal: AbortSignal.timeout(3000) })).json()).find(k => k.startsWith('aw-watcher-afk_'))
     if (!awBucket) return null
@@ -63,7 +80,7 @@ async function readAfk() {
     return e ? { afk: e.data.status === 'afk', since: Date.parse(e.timestamp) } : null
   } catch { awBucket = undefined; return null }
 }
-const readVr = () => new Promise(ok => execFile('tasklist', ['/FO', 'CSV', '/NH'], { windowsHide: true }, (err, out) => ok(!err && /"(VRChat|vrserver)\.exe"/i.test(out))))
+const readVr = () => typeof readPresence()?.vr === 'boolean' ? Promise.resolve(readPresence().vr) : new Promise(ok => execFile('tasklist', ['/FO', 'CSV', '/NH'], { windowsHide: true }, (err, out) => ok(!err && /"(VRChat|vrserver)\.exe"/i.test(out))))
 
 // Google カレンダーは claude -p にコネクタで読ませる（15 秒ほど）。答えの JSON 1 行か、読めなければ undefined
 function askCalendar(prompt, key) {

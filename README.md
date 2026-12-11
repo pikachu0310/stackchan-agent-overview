@@ -78,8 +78,8 @@ CONFIG_OTA_URL="http://stackchan-agent.local:8003/xiaozhi/ota/"
 
 サーバーが 15 秒ごとに、本人がいまどこにいるか（PC・VR・部屋にいる・寝たか聞いている・出かけている・離れている・寝ている）を決める。変わったときだけ `data/presence.log` に 1 行残す。
 
-- PC: ActivityWatch（127.0.0.1:5600）の afk。3 分さわらないと afk になり、afk の始まりが最後にさわった時刻。
-- VR: VRChat.exe か vrserver.exe が動いていれば VR 中（さわらないので afk になるが、寝てはいない）。
+- PC: 本人の状態の見張り（`C:/Users/pikac/agents/discord/noctiluca/presence.py` が書く `C:/Users/pikac/.noctiluca/presence/now.json`）の、本人が手で触った最後の時刻。3 分さわらないと離れた。AI（windows-mcp・Codex・キーを送るスクリプト）が送った操作は数えない（12/11 07:56 に、AI のキー操作で目覚ましが止まったため）。now.json が 2 分より古いときだけ ActivityWatch（127.0.0.1:5600）の afk に戻る。
+- VR: 同じ now.json の `vr`（VRChat を VR で動かしている・SteamVR・Virtual Desktop がつながっている）。さわらないので離れて見えるが、寝てはいない。デスクトップで動く VRChat（AI のワールドの試験など）は VR に数えない。
 - 顔と声: スタックちゃんのカメラで顔が見えた時刻、名前を呼んで話しかけた時刻。聞き流しの文字起こしは使わない（静かな部屋で「おやすみなさい」などの空耳が出るため）。
 - 暗さ: カメラの明るさ（明かりを消すと 30 前後、点いていれば 100〜150。45 より下を暗いとする）。
 - スマホ（iPhone のショートカット）: 家に着いた・家を出た・睡眠集中モードがオンになった、を `/phone?e=home|away|bed` で受け取る。
