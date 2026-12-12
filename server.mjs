@@ -15,6 +15,7 @@ import OpusScript from 'opusscript'
 import { createSleep } from './sleep.mjs'
 import { createLights } from './lights.mjs'
 import { sleepPage } from './sleep-page.mjs'
+import { createMetrics, TEST_TEXT } from './speech-metrics.mjs'
 
 process.chdir(fileURLToPath(new URL('.', import.meta.url)))
 mkdirSync('data/photos', { recursive: true }); mkdirSync('data/transcripts', { recursive: true })
@@ -27,16 +28,21 @@ const VOICEVOX_EXE = `${process.env.USERPROFILE}/.voicemode/services/voicevox/wi
 const VOICE_FILE = 'data/voice.json'
 let voice = { speaker: 3, speed: 1.1, ...(existsSync(VOICE_FILE) ? JSON.parse(readFileSync(VOICE_FILE, 'utf8')) : {}) }
 const NAME = 'stackchan-agent.local' // 本体はこの名前で PC を探す（この下の mDNS で答える）。PC の IP が変わってもつながる
-const AHEAD = 12 // 本体へ先に送っておく音の枚数（60ms ずつ）。本体は 20 枚まで持てる。少ないと Wi-Fi の揺れで途切れる
-const OUT_RATE = 24000, FRAME = OUT_RATE * 60 / 1000 // 本体へ送る音: 24kHz・60ms ごとの Opus
+const AHEAD = /^(?:[0-9]|1[0-9]|20)$/.test(process.env.TTS_AHEAD) ? Number(process.env.TTS_AHEAD) : 12
+const FRAME_MS = [20, 40, 60].includes(Number(process.env.TTS_FRAME_MS)) ? Number(process.env.TTS_FRAME_MS) : 60
+const OUT_RATE = 24000, FRAME = OUT_RATE * FRAME_MS / 1000 // マイクの設定は変えない
 const GEMINI = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${process.env.GEMINI_API_KEY}`
 const GEMINI_SEC = 15 * 3600, USED = 'C:/Users/pikac/agents/discord/voice/data/gemini.json' // 通話の Claude と同じ月の上限を分け合う
 // 通話は閉じずにずっと聞く。最後のやり取りから AWAKE の間は何を話しても答える（Gemini で聞く）。
 // それを過ぎたら、この PC の Whisper で聞き流し、「スタックちゃん」と呼ばれたときだけ答える（音は PC の外に出ない）
 const AWAKE = 30_000
 const ALIKE = '(?:[スズサさ][タダツつ]?ッ?|パッ)[クカかく](?:ちゃん|チャン|じゃん|ジャン)' // 部屋がうるさいときの聞き違い（サクちゃん・サッカちゃん・さつかちゃん・スタッカちゃん・パックジャン。12/7 夕方）
-const NAME_RE = new RegExp(`ス[タダパバ]ッ?[クフグプ]|[スズ].ッ?[クフグプ]ちゃん|すたっく|stack|ｽﾀｯｸ|${ALIKE}`, 'i') // 聞き違い（スパック・スタッフ・ズタックちゃん）も拾う
-const NAME_RE_ALL = new RegExp(`(?:ス[タダパバ]ッ?[クフグプ]|すたっく|stack|ｽﾀｯｸ)(?:ちゃん|チャン)?|[スズ].ッ?[クフグプ](?:ちゃん|チャン)|${ALIKE}`, 'gi') // 名前だけの呼びかけを見分ける
+// 12/7 の Whisper。「さっくちゃん」「あさっかちゃん」は呼びかけだけのときに限る。
+const SHORT_CALL = String.raw`^[\s、。！？!?]*(?:あ?さっ[くか]|たっく)ちゃん[\s、。！？!?ー〜~]*$`
+// 実家での聞き違い。「アタックちゃん」など単語の一部は拾わない。
+const CLIPPED_NAME = String.raw`(?<![ァ-ヿー])(?:キ)?タック(?:ちゃん|チャン)(?!ねる|ネル)`
+const NAME_RE = new RegExp(`(?:ス[タダパバ]ッ?(?:[クグプ]|フ(?!ォン))|すたっく|stack|ｽﾀｯｸ)(?:ちゃん|チャン)?|[スズ].ッ?[クフグプ](?:ちゃん|チャン)|${ALIKE}|${SHORT_CALL}|${CLIPPED_NAME}`, 'i')
+const NAME_RE_ALL = new RegExp(NAME_RE.source, 'gi')
 const BRAIN_MAX = 80_000 // 頭の文脈がこのトークン数を超えたら、記録を読ませた新しい頭に替える（忘れはしない。12/7 本人「それまでの会話を忘れるのは…消さないでほしい」）
 const EMOTIONS = ['neutral', 'happy', 'laughing', 'angry', 'sad', 'crying', 'sleepy', 'doubtful']
 const PROMPT = `あなたは Claude。pikachu0310（本人）の部屋にいる小さなロボット「スタックちゃん」の体に入って、本人と声で話しています。返事はそのまま音声で読み上げられます。
@@ -60,6 +66,7 @@ const log = (...a) => {
 }
 process.on('unhandledRejection', e => log('unhandled', e))
 process.on('uncaughtException', e => log('uncaught', e))
+const metrics = await createMetrics({ sample_rate: OUT_RATE, frame_ms: FRAME_MS, format: 'opus', ahead: AHEAD }, log)
 
 function lanAddress() {
   const all = Object.entries(networkInterfaces()).flatMap(([name, list]) => list.map(a => ({ name, ...a })))
@@ -71,6 +78,7 @@ let dev // いまつながっている本体（1台だけ）
 const send = (s, o) => { if (s.ws.readyState === 1) s.ws.send(JSON.stringify({ session_id: s.id, ...o })) }
 
 function mcp(s, method, params, timeout = 30_000) {
+  if (s.closed || s.ws.readyState !== 1) return Promise.reject(new Error('本体との通話が閉じた'))
   const id = s.nextId++
   send(s, { type: 'mcp', payload: { jsonrpc: '2.0', id, method, params } })
   return new Promise((ok, ng) => {
@@ -81,30 +89,46 @@ function mcp(s, method, params, timeout = 30_000) {
 
 function session(ws, req) {
   const s = { ws, id: randomUUID(), pending: new Map(), nextId: 1, listening: false, lastActivity: Date.now(), decoder: new OpusScript(16000, 1, OpusScript.Application.VOIP) }
+  s.address = req.socket.remoteAddress
+  s.visionHost = process.env.STACKCHAN_HOST ?? (req.socket.localAddress?.replace(/^::ffff:/, '') || HOST)
   resetEar(s)
-  if (dev) dev.ws.close()
+  if (dev) dev.disconnect()
   dev = s
   log('本体がつながった', req.headers['device-id'], req.socket.remoteAddress)
   ws.on('message', (data, binary) => {
+    if (s.closed) return
     if (binary) return hear(s, data)
     let m
     try { m = JSON.parse(data) } catch { return }
     onJson(s, m).catch(e => log('受け取りのエラー', e))
   })
-  ws.on('close', () => {
-    log('本体との通話が閉じた')
+  s.disconnect = () => {
+    if (s.closed) return
+    s.closed = true
     if (dev === s) { dev = undefined; hush() }
+    if (ws.readyState !== 3) ws.terminate()
+    for (const reject of s.pending.values()) reject({ error: { message: '本体との通話が閉じた' } })
+    s.pending.clear()
     s.live?.end().catch(() => {})
+    resetEar(s)
     s.decoder.delete?.()
+    log('本体との通話が閉じた')
+  }
+  ws.on('close', s.disconnect)
+  ws.on('error', e => {
+    try { metrics.wsError(e) } finally { s.disconnect() }
   })
-  ws.on('error', e => log('websocket', e))
 }
 
 async function onJson(s, m) {
-  if (m.type === 'hello') {
-    send(s, { type: 'hello', transport: 'websocket', audio_params: { format: 'opus', sample_rate: OUT_RATE, channels: 1, frame_duration: 60 } })
+  if (!m || typeof m.type !== 'string') return
+  if (m.type === 'diag') {
+    if (s === dev) metrics.receive(s, m)
+  } else if (m.type === 'hello') {
+    send(s, { type: 'hello', transport: 'websocket', audio_params: { format: 'opus', sample_rate: OUT_RATE, channels: 1, frame_duration: FRAME_MS } })
     if (m.features?.mcp) {
-      await mcp(s, 'initialize', { capabilities: { vision: { url: `http://${HOST}:${PORT}/vision`, token: TOKEN } } }).catch(e => log('MCP 初期化', e.message))
+      await mcp(s, 'initialize', { capabilities: { vision: { url: `http://${s.visionHost}:${PORT}/vision`, token: TOKEN } } }).catch(e => log('MCP 初期化', e.message))
+      if (s.closed) return
       // 電源を入れた直後は返事が来ないことがある。1 回だけ聞き直す
       const r = await mcp(s, 'tools/list', { cursor: '' }).catch(() => mcp(s, 'tools/list', { cursor: '' })).catch(e => log('MCP 道具の一覧', e.message))
       if (r?.tools) { s.tools = r.tools.map(t => t.name); if (!s.toolsLogged) { s.toolsLogged = true; log('本体の道具', s.tools.join(' ')) } }
@@ -119,7 +143,7 @@ async function onJson(s, m) {
   } else if (m.type === 'mcp') {
     const p = m.payload
     if (p?.id !== undefined && s.pending.has(p.id)) { s.pending.get(p.id)(p); s.pending.delete(p.id) }
-  } else log('知らない種類', m)
+  } else log('知らない種類', m.type)
 }
 
 // ---- 聞く ----
@@ -127,7 +151,10 @@ async function onJson(s, m) {
 // LOUD: 部屋の物音は 300〜330、本人の声は 560〜1700（12/7 実測）
 // END_QUIET: 1 秒黙ったら話し終わり（0.7 秒では考えながら話すと文の途中で切れた。12/7）
 const LOUD = +(process.env.STACKCHAN_LOUD ?? 350), END_QUIET = 50, PREROLL = 15
-function resetEar(s) { s.pre = []; s.utt = null; s.live = undefined }
+function resetEar(s) {
+  s.utt?.preview?.abort()
+  s.pre = []; s.utt = null; s.live = undefined
+}
 function hear(s, data) {
   if (!s.listening || speakingNow) return
   let pcm
@@ -165,19 +192,54 @@ function frame(s, b) {
   if (loud) {
     u.voiced++; u.quiet = 0
     if (u.voiced === 8 && !s.live && u.awake) { s.live = cloud() ? gemini() : undefined; if (s.live) u.chunks.forEach(c => s.live.hear(c)) }
-  } else if (++u.quiet >= END_QUIET) endUtterance(s)
-  if (u.chunks.length >= 28 * 50) endUtterance(s)
+  } else if (++u.quiet >= END_QUIET) return endUtterance(s)
+  if (u.chunks.length >= 28 * 50 || (u.hit && u.chunks.length >= u.hit.end)) return endUtterance(s)
+  if (!u.awake && !u.hit && u.chunks.length % 200 === 0) checkName(s, u)
+}
+// 4 秒ごとに直近 5 秒だけ。境目の名前が割れないように 1 秒重ねる。
+// 途中の聞き取りは同時に 1 本。終話、切断、発話開始で結果を捨てる。
+let whisperBusy = 0, previewAfter = 0
+async function checkName(s, u) {
+  const voiced = u.voiced - (u.checkedVoiced ?? 0)
+  u.checkedVoiced = u.voiced
+  if (voiced < 20 || u.quiet >= 20 || awake(s) || whisperBusy || performance.now() < previewAfter) return
+  const start = Math.max(0, u.chunks.length - 250), end = u.chunks.length
+  const controller = u.preview = new AbortController()
+  const before = performance.now(), at = u.voiced
+  try {
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(6000)])
+    const text = await transcribeLocal(Buffer.concat(u.chunks.slice(start)), signal)
+    const match = NAME_RE.exec(text)
+    if (!match || s.utt !== u || dev !== s || awake(s)) return
+    // 呼びかけ前のテレビなどは渡さない。後ろの用件は最長 2 秒待ってまとめる。
+    u.hit = { text: text.slice(match.index), start, end: end + 100, voiced: at }
+    log('途中で名前を検出', `${(end / 50).toFixed(1)} 秒地点`)
+    if (u.chunks.length >= u.hit.end) endUtterance(s)
+  } catch {
+    // 途中の失敗は再試行もサービスの再起動もしない。通常の終話判定を続ける。
+  } finally {
+    u.preview = undefined
+    if (performance.now() - before > 3000) previewAfter = performance.now() + 12_000
+  }
 }
 function endUtterance(s) {
+  const heardAt = performance.now() // 無音を確認した時点。文字起こしの待ち時間も含める
   const u = s.utt, live = s.live
   resetEar(s)
   if (!u) return
   if (u.voiced < 10) { log('物音として捨てた', `voiced=${u.voiced} peak=${Math.round(u.peak)}`); live?.end().catch(() => {}); return }
-  const audio = Buffer.concat(u.chunks)
+  const audio = Buffer.concat(u.hit ? u.chunks.slice(u.hit.start) : u.chunks)
   if (live) spend(audio.length / 32000)
   const order = ears = ears.then(async () => {
+    if (dev !== s) return
     let text = live ? await live.end().catch(e => { log('Google の聞き取り', e.message); return null }) : null
+    if (u.hit && u.voiced - u.hit.voiced < 10) text = u.hit.text
     if (text == null) text = await transcribeLocal(audio).catch(e => { log('この PC の聞き取りも失敗', e.message); return '' })
+    if (dev !== s) return
+    if (u.hit) {
+      const match = NAME_RE.exec(text)
+      text = match ? text.slice(match.index) : u.hit.text
+    }
     const asleep = !u.awake && !awake(s)
     if (asleep && !NAME_RE.test(text)) { if (text) { log('聞き流した', JSON.stringify(text), `peak=${Math.round(u.peak)}`); note('（聞き流し）', text) }; return }
     if (!text) return // 言葉にならない音では起きている時間を延ばさない
@@ -189,9 +251,9 @@ function endUtterance(s) {
     send(s, { type: 'stt', text })
     // 名前を呼ばれたら、考える前にすぐ返す（遠くや寝床からでも、聞こえたと分かるように。12/7 本人「寝る直前とかに遠くで話しかけた時とかの体験をよくしたい」）
     const nameOnly = NAME_RE.test(text) && !text.replace(NAME_RE_ALL, '').replace(/[\s\p{P}ー〜~]/gu, '')
-    if (nameOnly) { if (!turn && !pending.length) { ack('はーい'); note('スタックちゃん', 'はーい') }; afterVoice(() => faceUser('呼ばれた')); return }
+    if (nameOnly) { if (!turn && !pending.length) { ack('はーい', heardAt); note('スタックちゃん', 'はーい') }; afterVoice(() => faceUser('呼ばれた')); return }
     if (asleep) { ack(); afterVoice(() => faceUser('呼ばれた')) }
-    heard(text)
+    heard(text, heardAt)
   })
   order.catch(e => log(e))
 }
@@ -244,20 +306,34 @@ function wav(pcm) {
   h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34); h.write('data', 36); h.writeUInt32LE(pcm.length, 40)
   return new Blob([h, pcm], { type: 'audio/wav' })
 }
-async function transcribeLocal(pcm) { // voicemode の Whisper（127.0.0.1:2022）
+async function transcribeLocal(pcm, preview) {
+  whisperBusy++
+  try {
+    const text = await whisper(pcm, preview, true)
+    // Whisper は物音だけでも prompt をそのまま返すことがある。名前だけのときは
+    // ヒントなしでも呼びかけに聞こえるかを確かめる。途中の判定では同じ期限を使う。
+    if (text.replace(/[\s\p{P}ー〜~]/gu, '') !== 'スタックちゃん') return text
+    const plain = await whisper(pcm, preview, false)
+    if (!NAME_RE.test(plain)) log('名前だけの聞き取りを再確認し見送り')
+    return plain
+  } finally { whisperBusy-- }
+}
+async function whisper(pcm, preview, prompt) { // voicemode の Whisper（127.0.0.1:2022）
   const form = new FormData()
   form.set('file', wav(pcm), 'speech.wav')
+  if (prompt) form.set('prompt', 'スタックちゃん')
   form.set('language', 'ja'); form.set('response_format', 'verbose_json'); form.set('temperature', '0')
   for (let attempt = 0; ; attempt++) {
     try {
-      const r = await fetch('http://127.0.0.1:2022/v1/audio/transcriptions', { method: 'POST', body: form, signal: AbortSignal.timeout(30_000) })
+      const signal = preview ?? AbortSignal.timeout(30_000)
+      const r = await fetch('http://127.0.0.1:2022/v1/audio/transcriptions', { method: 'POST', body: form, signal })
       if (!r.ok) throw new Error(`聞き取り HTTP ${r.status}`)
       const { segments } = await r.json()
       return segments.filter(s => !(s.no_speech_prob > 0.6 && s.avg_logprob < -0.6)).map(s => s.text.trim())
         .filter(t => t && !/^(?:\[.*\]|\(.*\)|(.{1,8})\1{4,})$/u.test(t))
         .filter(t => !/^(?:ご視聴ありがとうございました|チャンネル登録|最後までご視聴)[。!！]*$/u.test(t)).join('') // 静かな音で Whisper がよく作る言葉
     } catch (e) {
-      if (attempt >= 2) throw e
+      if (preview || attempt >= 2) throw e
       if (attempt === 0) spawn('pwsh', ['-NoProfile', '-File', `${process.env.USERPROFILE}/.voicemode/start-voice-services.ps1`], { windowsHide: true, stdio: 'ignore' }).on('error', log)
       await delay(attempt === 0 ? 750 : 2500)
     }
@@ -290,7 +366,9 @@ let brain, turn, pending = [], pendingSince = '', brainFull = false
 const FILLER = /^[\s、。…ー~〜!?！？]*(?:えっと|えーと|ええと|えー|あの|あのー|うーん|んー|うん|まあ|なんか|そうだな|そうだね)[\s、。…ー~〜!?！？]*$/
 let fillerWait
 let lastTalkAt = 0 // 本人が名前を呼んで話した最後の時刻（寝たかどうかの手がかり。sleep.mjs）
-function heard(text) {
+let pendingHeardAt
+function heard(text, heardAt) {
+  pendingHeardAt = heardAt
   lastTalkAt = Date.now()
   if (!pending.length) pendingSince = stamp()
   pending.push(text)
@@ -304,7 +382,7 @@ function ask() {
   if (!brain || brainFull) wake()
   const q = pending.join(' ')
   pending = []
-  const t = turn = { q, text: '', said: 0, voice: epoch, spoke: false }
+  const t = turn = { q, text: '', said: 0, voice: epoch, spoke: false, metric: metrics.begin('reply', pendingHeardAt) }
   // 考えている間の顔。すぐ答えが来るときは出さない（顔がぱっと替わってちらつかないように）。答えの最初の表情か、黙るときの neutral で戻る
   setTimeout(() => { if (turn === t && !t.emotion && dev) send(dev, { type: 'llm', emotion: 'doubtful', text: '' }) }, 800)
   const head = `[${new Date().toLocaleString('ja-JP', { dateStyle: 'short', timeStyle: 'short' })}]`
@@ -331,7 +409,7 @@ function say(t, final) { // 文が1つできるたびに読み上げる
   const end = final ? rest.length : Math.max(...[...'。！？!?\n'].map(c => rest.lastIndexOf(c))) + 1
   if (end < 1) return
   t.said += end
-  for (const s of rest.slice(0, end).split(/(?<=[。！？!?\n])/)) if (/[\p{L}\p{N}]/u.test(s)) { t.spoke = true; speak(s.trim(), t.voice) }
+  for (const s of rest.slice(0, end).split(/(?<=[。！？!?\n])/)) if (/[\p{L}\p{N}]/u.test(s)) { t.spoke = true; speak(s.trim(), t.voice, t.metric) }
 }
 function finish() {
   const t = turn
@@ -391,8 +469,12 @@ function wake() {
 
 // ---- 話す ----
 let epoch = 0, speaking = Promise.resolve(), ttsOn = false, speakingNow = false
-function hush() { epoch++; playEnd = 0; if (ttsOn && dev) endTts() }
-function endTts() { ttsOn = false; speakingNow = false; if (dev) { send(dev, { type: 'tts', state: 'stop' }); dev.lastActivity = Date.now() } }
+function hush() { epoch++; playEnd = 0; if (ttsOn) endTts(true) }
+function endTts(interrupted = false) {
+  metrics.finish(interrupted)
+  ttsOn = false; speakingNow = false
+  if (dev) { send(dev, { type: 'tts', state: 'stop' }); dev.lastActivity = Date.now() }
+}
 let encoder = new OpusScript(OUT_RATE, 1, OpusScript.Application.AUDIO)
 encoder.setBitrate(48000) // ふだんの約 27kbps だと、ずんだもんの声がざらつく（12/7 本人「ノイズがかかったような感じ」）
 // 音は1本の時間の流れに乗せて送る。文と文の間で本体の手持ちを空にしない（空になると途切れる）。
@@ -401,7 +483,7 @@ let playEnd = 0
 const drained = async () => { const t = playEnd - Date.now(); if (t > 0) await delay(t) }
 // 声を鳴らし終えてからする（鳴らしている間に撮ったり首を動かしたりすると、本体の手が回らず音が途切れる）
 const afterVoice = fn => { speaking.then(drained).then(fn) }
-function speak(text, at) {
+function speak(text, at, metric) {
   if (at !== epoch) return
   const post = async (path, body) => {
     const r = await fetch(VOICEVOX + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(30_000) })
@@ -413,14 +495,15 @@ function speak(text, at) {
     const q = await (await post(`/audio_query?speaker=${speaker}&text=${encodeURIComponent(text)}`)).json()
     const wav = Buffer.from(await (await post(`/synthesis?speaker=${speaker}`, JSON.stringify({ ...q, outputSamplingRate: OUT_RATE, outputStereo: false, speedScale: speed, pauseLengthScale: 0.9, prePhonemeLength: 0.05, postPhonemeLength: 0.15 }))).arrayBuffer())
     return loudness(wav.subarray(wav.indexOf('data') + 8))
-  })(), text, at)
+  })(), text, at, metric)
 }
-function play(audio, text, at) { // 24kHz の PCM を 60ms ずつ Opus にして本体へ流す。前の音が終わってから
+function play(audio, text, at, metric) { // PCM を Opus にして本体へ流す。前の音が終わってから
   audio.catch(() => {})
   speaking = speaking.then(async () => {
     const pcm = await audio
     const s = dev
     if (at !== epoch || !s) return
+    if (metric) metrics.start(metric)
     if (!ttsOn) {
       ttsOn = speakingNow = true
       send(s, { type: 'tts', state: 'start' })
@@ -431,20 +514,23 @@ function play(audio, text, at) { // 24kHz の PCM を 60ms ずつ Opus にして
       if (at !== epoch || dev !== s) return
     }
     if (text) send(s, { type: 'tts', state: 'sentence_start', text })
+    // 文の切れ目で次の合成が間に合わなかった時間も遅れに含める。
+    let late = metric?.frames ? Math.max(0, Date.now() - playEnd) : 0
     if (playEnd < Date.now()) playEnd = Date.now()
     const n = Math.ceil(pcm.length / 2 / FRAME), t0 = Date.now()
-    let late = 0 // 送るのが鳴らす時刻より遅れた最大（ms）。遅れると本体の手持ちが尽きて声が途切れる
     for (let i = 0; i < n; i++) {
       if (at !== epoch || dev !== s) return
       let f = pcm.subarray(i * FRAME * 2, (i + 1) * FRAME * 2)
       if (f.length < FRAME * 2) f = Buffer.concat([f, Buffer.alloc(FRAME * 2 - f.length)])
+      if (s.ws.readyState !== 1) return
+      s.ws.send(Buffer.from(encoder.encode(f, FRAME)))
       late = Math.max(late, Date.now() - playEnd)
-      if (s.ws.readyState === 1) s.ws.send(Buffer.from(encoder.encode(f, FRAME)))
-      playEnd += 60
-      const wait = playEnd - AHEAD * 60 - Date.now() // 本体の手持ちが AHEAD 枚を超えないように待つ
+      if (metric) metrics.sent(metric, late)
+      playEnd += FRAME_MS
+      const wait = playEnd - AHEAD * FRAME_MS - Date.now()
       if (wait > 0) await delay(wait)
     }
-    if (process.env.TTS_DEBUG || late > 200) log('声の送り', `${n} 枚（${(n * 0.06).toFixed(1)} 秒分）を ${((Date.now() - t0) / 1000).toFixed(1)} 秒で送った。遅れ最大 ${late}ms、送り待ち ${s.ws.bufferedAmount}B`)
+    if (process.env.TTS_DEBUG || late > 200) log('声の送り', `${n} 枚（${(n * FRAME_MS / 1000).toFixed(1)} 秒分）を ${((Date.now() - t0) / 1000).toFixed(1)} 秒で送った。遅れ最大 ${late}ms、送り待ち ${s.ws.bufferedAmount}B`)
   }).catch(e => { log('話す', e.message); voicevoxUp() })
 }
 // 名前を呼ばれた合図。text があれば声で（「はーい」）、なければ短い音（ピコン）。鳴らし終えたらすぐ聞く側に戻る
@@ -465,10 +551,10 @@ const BEEP = (() => {
   out.forEach((v, i) => pcm.writeInt16LE(Math.round(v * 32767), i * 2))
   return pcm
 })()
-function ack(text) {
+function ack(text, heardAt) {
   const at = epoch
   if (dev) send(dev, { type: 'llm', emotion: 'happy', text: '' })
-  if (text) speak(text, at)
+  if (text) speak(text, at, metrics.begin('ack', heardAt))
   else play(Promise.resolve(CHIME), '', at)
   speaking = speaking.then(drained).then(() => { if (at === epoch && ttsOn && !turn?.spoke) endTts() })
 }
@@ -487,23 +573,47 @@ function loudness(pcm) {
 // ---- カメラ: 写真を撮る（同時に1枚だけ）と、本人の顔の方を向く ----
 let photoWaiter, camera = Promise.resolve()
 const GLANCE = '__glance__'
+function storePhoto(jpeg, question) {
+  const glance = question === GLANCE
+  const path = glance ? 'data/glance.jpg' : `data/photos/${new Date().toLocaleString('sv').replace(/[: ]/g, '-')}.jpg`
+  writeFileSync(path, jpeg)
+  if (!glance) log('写真を受け取った', path, jpeg.length, question)
+  return { path, image: jpeg.toString('base64') }
+}
 function takePhoto(question) {
   const job = camera.then(async () => {
-    if (!dev) throw new Error('本体がつながっていない')
-    const got = new Promise(ok => { photoWaiter = ok; setTimeout(() => ok(null), 15_000) })
-    // 顔を見るだけなら、音も画面表示もない glance（firmware/stackchan-firmware.patch）で撮る。
-    // glance は写真を返事の中に入れて今の WebSocket で返す（1.6.5 から）。take_photo と古い本体は /vision へ送ってくる
-    const r = await mcp(dev, 'tools/call', { name: question === GLANCE ? 'self.camera.glance' : 'self.camera.take_photo', arguments: { question } })
-    const img = imageOf(r)
-    if (img) {
+    const s = dev
+    if (!s) throw new Error('本体がつながっていない')
+    let timer, received
+    const got = new Promise(ok => {
+      photoWaiter = photo => { received = photo; ok(photo) }
+      timer = setTimeout(() => ok(null), 15_000)
+    })
+    const capture = (name, q) => mcp(s, 'tools/call', { name, arguments: { question: q } })
+    try {
+      // 転送失敗で WS まで止まる 1.6.7 用。無音になるので明示した場合だけ使う。
+      const glance = question === GLANCE || (process.env.STACKCHAN_LOOK_WS === '1' && s.tools?.includes('self.camera.glance'))
+      let r
+      try {
+        r = await capture(glance ? 'self.camera.glance' : 'self.camera.take_photo', glance ? GLANCE : question)
+        if (r?.isError) throw new Error(r.content?.[0]?.text)
+      } catch (e) {
+        if (received) return received
+        // 通常のシャッターを残す。HTTP 転送が失敗したときだけ既存の WS で 1 枚取り直す。
+        if (glance || dev !== s || !s.tools?.includes('self.camera.glance') ||
+            !/Failed to upload photo|Failed to connect to explain URL/.test(e.message)) throw e
+        log('写真の HTTP 転送に失敗。WebSocket で撮り直す')
+        r = await capture('self.camera.glance', GLANCE)
+        if (!imageOf(r)) throw e
+      }
+      const img = imageOf(r)
+      if (img) return storePhoto(Buffer.from(img, 'base64'), question)
+      if (/"success":\s*false/.test(r?.content?.[0]?.text ?? '')) return null
+      return received ?? await got
+    } finally {
+      clearTimeout(timer)
       photoWaiter = undefined
-      writeFileSync('data/glance.jpg', Buffer.from(img, 'base64'))
-      return { path: 'data/glance.jpg', image: img }
     }
-    if (/"success":\s*false/.test(r?.content?.[0]?.text ?? '')) { photoWaiter = undefined; return null } // 撮れなかった（busy など）
-    const p = await got
-    photoWaiter = undefined
-    return p
   })
   camera = job.catch(() => {})
   return job
@@ -690,7 +800,7 @@ function ring(s) {
   note('スタックちゃん（目覚まし）', due.message)
   send(s, { type: 'llm', emotion: 'happy', text: '' })
   s.lastActivity = Date.now() // 名前なしで返事できるように起きておく
-  speak(due.message, epoch)
+  speak(due.message, epoch, metrics.begin('alarm'))
   speaking = speaking.then(drained).then(() => { if (!turn?.spoke) endTts() })
 }
 // ---- 寝た・起きたを見て、寝た時刻から起こす（sleep.mjs） ----
@@ -706,13 +816,15 @@ async function announce(text, emotion = 'happy', { beep, volume } = {}) {
   s.lastActivity = Date.now()
   const at = epoch
   if (beep) play(Promise.resolve(BEEP), '', at)
-  speak(text, at)
+  speak(text, at, metrics.begin('announce'))
   speaking = speaking.then(drained).then(() => {
     if (!turn?.spoke) endTts()
     if (v0 !== undefined) devTool('self.audio_speaker.set_volume', { volume: v0 }).catch(() => {})
   })
 }
 const isLocal = a => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(a)
+const isTail = a => /^(?:100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|fd7a:115c:a1e0:)/i.test(String(a).replace(/^::ffff:/, ''))
+const viaTail = req => isTail(req.socket.localAddress) && isTail(req.socket.remoteAddress)
 const nearby = a => { a = String(a).replace(/^::ffff:/, ''); return isLocal(a) || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(a) || /^fd7a:115c:a1e0:/i.test(a) } // この PC・家の LAN・Tailscale
 const PHONE_KEY = existsSync('data/phone.key') ? readFileSync('data/phone.key', 'utf8').trim() : (() => { const k = randomBytes(12).toString('hex'); writeFileSync('data/phone.key', k); return k })()
 const devTool = (name, args) => dev ? mcp(dev, 'tools/call', { name, arguments: args }) : Promise.reject(new Error('本体がつながっていない'))
@@ -739,6 +851,26 @@ function heardSomeone() { // 鳴っている目覚ましは、本人が何か言
 
 // ---- HTTP（OTA・写真・道具） ----
 const body = req => new Promise((ok, ng) => { const c = []; req.on('data', d => c.push(d)).on('end', () => ok(Buffer.concat(c))).on('error', ng) })
+// Node が chunked を展開した後の受信量。写真やヘッダーの内容は残さない。
+async function photoBody(req) {
+  const start = Date.now()
+  log('写真のHTTPヘッダー受信')
+  // 本体は応答を 15 秒待って諦める。切断通知まで届かなくても受信待ちを残さない。
+  req.setTimeout(20_000, () => req.destroy())
+  let bytes = 0, events = 0, last = start, jpegStart = false, jpegEnd = false, prev
+  req.on('data', data => {
+    bytes += data.length
+    events++
+    last = Date.now()
+    jpegStart ||= (prev === 255 && data[0] === 216) || data.includes(Buffer.from([255, 216]))
+    jpegEnd ||= (prev === 255 && data[0] === 217) || data.includes(Buffer.from([255, 217]))
+    prev = data.at(-1)
+  })
+  try { return await body(req) } finally {
+    log('写真のHTTP受信', { chunked: req.headers['transfer-encoding'] === 'chunked', complete: req.complete,
+      bytes, events, jpegStart, jpegEnd, elapsed_ms: Date.now() - start, idle_ms: Date.now() - last })
+  }
+}
 const json = (res, code, o) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)) }
 // ケーブルなしの本体の更新。data/firmware/ に stackchan-<版>.bin を置くと、本体が起動したとき（または self.upgrade_firmware で）
 // 今より新しい版があればそれを取りに来て書き換える。書き換えたあと 20 秒動けなければ、本体は前の版に戻る
@@ -750,9 +882,16 @@ function latestFirmware() {
   const all = readdirSync(FW_DIR).map(f => /^stackchan-(\d+(?:\.\d+)*)\.bin$/.exec(f)).filter(Boolean)
   return all.reduce((best, m) => (!best || newer(m[1], best.version) ? { version: m[1], file: m[0] } : best), null)
 }
+let measuring = 0
 const server = http.createServer(async (req, res) => {
   try {
+    const requestedAt = performance.now()
     const url = new URL(req.url, 'http://x')
+    if (req.method === 'GET' && ['/diag', '/metrics'].includes(url.pathname)) {
+      if (!isLocal(req.socket.remoteAddress) && !viaTail(req)) return json(res, 403, { error: 'forbidden' })
+      res.setHeader('Cache-Control', 'no-store')
+      return json(res, 200, metrics.read(url.pathname, url.searchParams.get('n')))
+    }
     if (url.pathname.startsWith('/xiaozhi/ota')) {
       const raw = (await body(req)).toString()
       let info = {}
@@ -777,8 +916,8 @@ const server = http.createServer(async (req, res) => {
       return createReadStream(`${FW_DIR}/${file}`).pipe(res)
     }
     if (url.pathname === '/vision' && req.method === 'POST') {
-      if (req.headers.authorization !== `Bearer ${TOKEN}`) return json(res, 401, { success: false })
-      const data = await body(req), boundary = /boundary=(.+)$/.exec(req.headers['content-type'] ?? '')?.[1]
+      if (req.headers.authorization !== `Bearer ${TOKEN}`) { log('写真の認証失敗'); return json(res, 401, { success: false }) }
+      const data = await photoBody(req), boundary = /boundary=(.+)$/.exec(req.headers['content-type'] ?? '')?.[1]
       let jpeg, question = ''
       for (const part of boundary ? split(data, Buffer.from(`--${boundary}`)) : []) {
         const h = part.indexOf('\r\n\r\n')
@@ -787,17 +926,16 @@ const server = http.createServer(async (req, res) => {
         if (/name="question"/.test(head)) question = content.toString()
         else if (/filename=|image\/jpeg/.test(head)) jpeg = content
       }
-      if (!jpeg) return json(res, 400, { success: false })
-      const glance = question === GLANCE // 顔の向きを見るためだけの写真は残さず、上書きする
-      const path = glance ? 'data/glance.jpg' : `data/photos/${new Date().toLocaleString('sv').replace(/[: ]/g, '-')}.jpg`
-      writeFileSync(path, jpeg)
-      if (!glance) log('写真を受け取った', path, jpeg.length, question)
-      photoWaiter?.({ path, image: jpeg.toString('base64') })
+      if (!jpeg) { log('写真の形式不正', data.length); return json(res, 400, { success: false }) }
+      const photo = storePhoto(jpeg, question)
+      photoWaiter?.(photo)
       return json(res, 200, { success: true, result: '写真はサーバーで受け取りました' })
     }
     if (url.pathname === '/tool' && req.method === 'POST') {
-      if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) return json(res, 403, { error: 'forbidden' })
+      const local = isLocal(req.socket.remoteAddress)
+      if (!local && !(viaTail(req) && req.headers['x-stackchan-measure'] === '1')) return json(res, 403, { error: 'forbidden' })
       const { name, arguments: args } = JSON.parse((await body(req)).toString())
+      if (!local && (name !== 'say' || args?.text !== TEST_TEXT)) return json(res, 403, { error: 'forbidden' })
       if (name === 'voice') { // 声の速さ・話者はサーバー側で変える
         if (args.speed) voice.speed = Math.min(1.6, Math.max(0.8, +args.speed))
         if (args.speaker !== undefined) voice.speaker = +args.speaker
@@ -807,11 +945,19 @@ const server = http.createServer(async (req, res) => {
       }
       if (name === 'say') { // ためし用: 本体に読み上げさせる（node から POST /tool {"name":"say","arguments":{"text":"…"}}）
         if (!dev) return json(res, 409, { error: '本体がつながっていない' })
+        if (req.headers['x-stackchan-measure'] === '1' && (turn || ttsOn || measuring)) return json(res, 409, { error: '発話中' })
         const at = epoch
-        speak(String(args.text ?? 'テストなのだ'), at)
-        speaking = speaking.then(drained).then(() => { if (at === epoch && ttsOn && !turn) endTts() })
-        await speaking
-        return json(res, 200, { result: '読み上げた' })
+        const metric = metrics.begin('say', requestedAt)
+        measuring++
+        try {
+          speak(String(args.text ?? 'テストなのだ'), at, metric)
+          speaking = speaking.then(drained).then(() => {
+            if (at === epoch && ttsOn && !turn) endTts()
+            else if (at === epoch) metrics.finish()
+          })
+          await speaking
+          return json(res, 200, { result: '読み上げた', metric_id: metric.id })
+        } finally { measuring-- }
       }
       if (name === 'sleep') return json(res, 200, { result: sleeper.tool(args ?? {}) }) // 寝る合図・起こす時刻・いまの様子
       if (name === 'alarm') { // 目覚まし（サーバー側で持つ。本体がつながっていなくても入れられる）
@@ -863,7 +1009,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 400, { error: 'action が分からない' })
       }
     }
-    if (url.pathname === '/health') return json(res, 200, { ok: true, connected: !!dev, host: HOST })
+    if (url.pathname === '/health') return json(res, 200, { ok: true, connected: !!dev, host: HOST, speaking: ttsOn, thinking: !!turn })
     if (url.pathname === '/wifi') { // 本体に Wi-Fi を Bluetooth で渡すページ。Web Bluetooth は localhost なら使える
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       return res.end(readFileSync(new URL('./tools/wifi-setup.html', import.meta.url)))
@@ -878,6 +1024,16 @@ function split(buf, sep) {
   return out
 }
 const wss = new WebSocketServer({ noServer: true })
+// 本体の HTTP は接続してもヘッダーが届かない場合がある。TCP の受信バイト数だけで区別する。
+server.on('connection', socket => {
+  if (!photoWaiter || socket.remoteAddress !== dev?.address) return
+  const start = Date.now()
+  const report = stage => log('撮影中のTCP', stage, { elapsed_ms: Date.now() - start,
+    received: socket.bytesRead, sent: socket.bytesWritten })
+  report('接続')
+  const timer = setTimeout(() => report('応答待ち'), 10_000)
+  socket.once('close', () => { clearTimeout(timer); report('切断') })
+})
 server.on('upgrade', (req, sock, head) => {
   const url = new URL(req.url, 'http://x')
   if (!url.pathname.startsWith('/xiaozhi/v1')) return sock.destroy()
