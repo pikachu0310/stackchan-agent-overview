@@ -17,7 +17,13 @@ import { createLights } from './lights.mjs'
 import { sleepPage } from './sleep-page.mjs'
 import { createMetrics, TEST_TEXT } from './speech-metrics.mjs'
 
-process.chdir(fileURLToPath(new URL('.', import.meta.url)))
+// wake-bench は専用の作業ディレクトリで fork する。通常の接続からは選べない。
+const wakeBench = process.argv.includes('--wake-bench')
+const wakeBaseline = wakeBench && process.argv.includes('--baseline')
+if (wakeBench) {
+  if (!process.send || process.env.STACKCHAN_PORT !== '0' || existsSync('data')) throw Error('wake-bench は空の一時領域で起動してください')
+  process.on('disconnect', () => process.exit())
+} else process.chdir(fileURLToPath(new URL('.', import.meta.url)))
 mkdirSync('data/photos', { recursive: true }); mkdirSync('data/transcripts', { recursive: true })
 const PORT = +(process.env.STACKCHAN_PORT ?? 8003)
 const HOST = process.env.STACKCHAN_HOST ?? lanAddress()
@@ -41,7 +47,9 @@ const ALIKE = '(?:[スズサさ][タダツつ]?ッ?|パッ)[クカかく](?:ち�
 const SHORT_CALL = String.raw`^[\s、。！？!?]*(?:あ?さっ[くか]|たっく)ちゃん[\s、。！？!?ー〜~]*$`
 // 実家での聞き違い。「アタックちゃん」など単語の一部は拾わない。
 const CLIPPED_NAME = String.raw`(?<![ァ-ヿー])(?:キ)?タック(?:ちゃん|チャン)(?!ねる|ネル)`
-const NAME_RE = new RegExp(`(?:ス[タダパバ]ッ?(?:[クグプ]|フ(?!ォン))|すたっく|stack|ｽﾀｯｸ)(?:ちゃん|チャン)?|[スズ].ッ?[クフグプ](?:ちゃん|チャン)|${ALIKE}|${SHORT_CALL}|${CLIPPED_NAME}`, 'i')
+// 「スタッフさん」でも起きていた。「フ」は「ちゃん」が続く場合だけ許す。
+const NAME_END = wakeBaseline ? '(?:[クグプ]|フ(?!ォン))' : '[クグプ]'
+const NAME_RE = new RegExp(`(?:ス[タダパバ]ッ?${NAME_END}|すたっく|stack|ｽﾀｯｸ)(?:ちゃん|チャン)?|[スズ].ッ?[クフグプ](?:ちゃん|チャン)|${ALIKE}|${SHORT_CALL}|${CLIPPED_NAME}`, 'i')
 const NAME_RE_ALL = new RegExp(NAME_RE.source, 'gi')
 const BRAIN_MAX = 80_000 // 頭の文脈がこのトークン数を超えたら、記録を読ませた新しい頭に替える（忘れはしない。12/7 本人「それまでの会話を忘れるのは…消さないでほしい」）
 const EMOTIONS = ['neutral', 'happy', 'laughing', 'angry', 'sad', 'crying', 'sleepy', 'doubtful']
@@ -122,7 +130,11 @@ function session(ws, req) {
 
 async function onJson(s, m) {
   if (!m || typeof m.type !== 'string') return
-  if (m.type === 'diag') {
+  if (wakeBench && m.type === 'bench_end') {
+    await ears
+    await speaking
+    send(s, { type: 'bench_done', ...s.bench, unfinished: !!s.utt })
+  } else if (m.type === 'diag') {
     if (s === dev) metrics.receive(s, m)
   } else if (m.type === 'hello') {
     send(s, { type: 'hello', transport: 'websocket', audio_params: { format: 'opus', sample_rate: OUT_RATE, channels: 1, frame_duration: FRAME_MS } })
@@ -136,6 +148,7 @@ async function onJson(s, m) {
   } else if (m.type === 'listen') {
     if (m.state === 'start') {
       s.listening = true; s.lastActivity = Date.now(); resetEar(s)
+      if (wakeBench) { s.lastActivity = 0; s.bench = { voiced: 0, transcribed: 0, empty: 0 }; return }
       // 最初に聞けるようになった時点でプロセスだけ先に起動。会話の読み込みと送信は ask まで待つ。
       if (s === dev && !brain) wake()
     }
@@ -165,7 +178,7 @@ function hear(s, data) {
   try { pcm = Buffer.from(s.decoder.decode(data)) } catch { return }
   for (let o = 0; o + 640 <= pcm.length; o += 640) frame(s, pcm.subarray(o, o + 640))
 }
-// 部屋の物音に合わせたしきい値。直近 5 秒の音の大きさの下から 2 割の所を物音とみなし、その 1.5 倍を声とする（LOUD より下げない）。
+// 部屋の物音に合わせたしきい値。直近 5 秒の音の大きさの下から 2 割の所を物音とみなす。
 // 暖房などで物音が LOUD を少し超えると話の終わりが分からず、28 秒ずつの塊になって名前が聞き取れなかった（12/7 夕方）
 function threshold(s, rms) {
   const h = s.levels ??= []
@@ -173,11 +186,13 @@ function threshold(s, rms) {
   s.levelTick = (s.levelTick ?? 0) + 1
   if (s.levelTick % 25 === 1) {
     s.floor = [...h].sort((x, y) => x - y)[Math.floor(h.length * 0.2)]
-    const loud = Math.round(Math.max(LOUD, s.floor * 1.5)), was = s.loud ?? LOUD
+    // 名前待ちで静かなときだけ下限を緩める。物音の 2.5 倍かつ 110 以上。手動指定は優先する。
+    const quiet = !wakeBaseline && process.env.STACKCHAN_LOUD == null && s.floor < 140 && !s.utt?.awake && !awake(s)
+    const loud = Math.round(quiet ? Math.max(110, s.floor * 2.5) : Math.max(LOUD, s.floor * 1.5)), was = s.loud ?? LOUD
     if (Math.abs(loud - was) > 40) log('しきい値', `${was} → ${loud}（物音 ${Math.round(s.floor)}）`)
     s.loud = loud
   }
-  return s.loud ?? LOUD
+  return s.loud < LOUD && awake(s) ? LOUD : s.loud ?? LOUD
 }
 function frame(s, b) {
   let power = 0
@@ -231,6 +246,7 @@ function endUtterance(s) {
   const u = s.utt, live = s.live
   resetEar(s)
   if (!u) return
+  if (s.bench) s.bench.voiced = Math.max(s.bench.voiced, u.voiced)
   if (u.voiced < 10) { log('物音として捨てた', `voiced=${u.voiced} peak=${Math.round(u.peak)}`); live?.end().catch(() => {}); return }
   const audio = Buffer.concat(u.hit ? u.chunks.slice(u.hit.start) : u.chunks)
   if (live) spend(audio.length / 32000)
@@ -241,7 +257,11 @@ function endUtterance(s) {
     let text = live ? await live.end().catch(e => { log('Google の聞き取り', e.message); return null }) : null
     if (u.hit && u.voiced - u.hit.voiced < 10) text = u.hit.text
     metric.timing.stt = text == null ? 'whisper' : live ? 'gemini' : 'preview'
-    if (text == null) text = await transcribeLocal(audio).catch(e => { log('この PC の聞き取りも失敗', e.message); return '' })
+    if (text == null) text = await transcribeLocal(audio).catch(e => {
+      if (s.bench) s.bench.failed = e.name
+      log('この PC の聞き取りも失敗', e.message); return ''
+    })
+    if (s.bench) { s.bench.transcribed++; if (!text) s.bench.empty++; if (u.hit) s.bench.preview = true }
     metrics.mark(metric, 'transcribed_s')
     if (dev !== s) return
     if (u.hit) {
@@ -257,11 +277,12 @@ function endUtterance(s) {
     heardSomeone()
     if (dev !== s) return
     send(s, { type: 'stt', text })
+    if (wakeBench) s.listening = false // 1 接続 1 問。合図だけを返し、Claude には渡さない
     // 名前を呼ばれたら、考える前にすぐ返す（遠くや寝床からでも、聞こえたと分かるように。12/7 本人「寝る直前とかに遠くで話しかけた時とかの体験をよくしたい」）
     const nameOnly = NAME_RE.test(text) && !text.replace(NAME_RE_ALL, '').replace(/[\s\p{P}ー〜~]/gu, '')
     if (nameOnly) { if (!turn && !pending.length) { ack('はーい', metric); note('スタックちゃん', 'はーい') }; afterVoice(() => faceUser('呼ばれた')); return }
     if (asleep) { ack(); afterVoice(() => faceUser('呼ばれた')) }
-    heard(text, metric)
+    if (!wakeBench) heard(text, metric)
   })
   order.catch(e => log(e))
 }
@@ -322,6 +343,8 @@ async function transcribeLocal(pcm, preview) {
     // ヒントなしでも呼びかけに聞こえるかを確かめる。途中の判定では同じ期限を使う。
     if (text.replace(/[\s\p{P}ー〜~]/gu, '') !== 'スタックちゃん') return text
     const plain = await whisper(pcm, preview, false)
+    // 雑音下での単独呼びかけ。ヒントありで名前そのもの、なしでも近い音だけのときに限る。
+    if (!wakeBaseline && plain.replace(/[\s\p{P}ー〜~]/gu, '') === 'スタッフさん') return text
     if (!NAME_RE.test(plain)) log('名前だけの聞き取りを再確認し見送り')
     return plain
   } finally { whisperBusy-- }
@@ -342,7 +365,7 @@ async function whisper(pcm, preview, prompt) { // voicemode の Whisper（127.0.
         .filter(t => !/^(?:ご視聴ありがとうございました|チャンネル登録|最後までご視聴)[。!！]*$/u.test(t)).join('') // 静かな音で Whisper がよく作る言葉
     } catch (e) {
       if (preview || attempt >= 2) throw e
-      if (attempt === 0) spawn('pwsh', ['-NoProfile', '-File', `${process.env.USERPROFILE}/.voicemode/start-voice-services.ps1`], { windowsHide: true, stdio: 'ignore' }).on('error', log)
+      if (!wakeBench && attempt === 0) spawn('pwsh', ['-NoProfile', '-File', `${process.env.USERPROFILE}/.voicemode/start-voice-services.ps1`], { windowsHide: true, stdio: 'ignore' }).on('error', log)
       await delay(attempt === 0 ? 750 : 2500)
     }
   }
@@ -905,7 +928,7 @@ const sleeper = createSleep({
   move: a => devTool('self.robot.set_head_angles', { yaw: -9999, pitch: -9999, ...a }).catch(() => {}),
   led: (r, g, b) => devTool('self.robot.set_led_color', { red: r, green: g, blue: b }).catch(() => {}),
 })
-setInterval(() => sleeper.tick(), 15_000) // 最初の見回りは 15 秒後（立ち上げ直後は本体がまだつながっていないため）
+if (!wakeBench) setInterval(() => sleeper.tick(), 15_000) // 最初の見回りは 15 秒後（立ち上げ直後は本体がまだつながっていないため）
 function heardSomeone() { // 鳴っている目覚ましは、本人が何か言ったら止める
   const before = alarms.length
   alarms = alarms.filter(a => !a.rang)
@@ -1122,7 +1145,8 @@ server.on('upgrade', (req, sock, head) => {
   if (req.headers.authorization !== `Bearer ${TOKEN}`) { log('合言葉が違う接続を断った', req.socket.remoteAddress); sock.end('HTTP/1.1 401 Unauthorized\r\n\r\n'); return }
   wss.handleUpgrade(req, sock, head, ws => session(ws, req))
 })
-server.listen(PORT, '0.0.0.0', () => log(`待ち受け開始 http://${NAME}:${PORT}/xiaozhi/ota/（${HOST}）`))
+if (wakeBench) server.listen(0, '127.0.0.1', () => process.send({ port: server.address().port }))
+else server.listen(PORT, '0.0.0.0', () => log(`待ち受け開始 http://${NAME}:${PORT}/xiaozhi/ota/（${HOST}）`))
 
 // ---- mDNS: 本体からの「${NAME} はどこ？」に、問い合わせが来た側の PC の住所で答える ----
 const mdns = dgram.createSocket({ type: 'udp4', reuseAddr: true })
@@ -1165,7 +1189,7 @@ mdns.on('message', (b, from) => {
   } catch (e) { log('mDNS', e.message) }
 })
 mdns.on('error', e => log('mDNS', e.message))
-mdns.bind(5353, () => {
+if (!wakeBench) mdns.bind(5353, () => {
   for (const a of Object.values(networkInterfaces()).flat()) if (a.family === 'IPv4' && !a.internal) try { mdns.addMembership('224.0.0.251', a.address) } catch {}
 })
 
@@ -1175,4 +1199,4 @@ async function voicevoxUp() {
   log('VOICEVOX を起動する')
   spawn(VOICEVOX_EXE, ['--use_gpu', '--host', '127.0.0.1', '--port', '50021'], { detached: true, windowsHide: true, stdio: 'ignore' }).on('error', e => log('VOICEVOX', e.message)).unref()
 }
-voicevoxUp()
+if (!wakeBench) voicevoxUp()
