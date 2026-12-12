@@ -14,17 +14,20 @@ const drops = ['decode_drops', 'decode_drop', 'decode_dropped', 'decode_drop_cou
 const underruns = ['output_underruns', 'output_underrun', 'output_underrun_count', 'underruns',
   'underrun_count', 'underrun', 'playback_underruns', 'playback_underrun_count', 'play_underruns',
   'audio_underruns', 'output_starved', 'output_starve_count']
-const fields = new Set([...ram, ...drops, ...underruns, ...[...drops, ...underruns].flatMap(k => [k + '_total', k + '_delta']),
+const counts = ['received_frames', 'played_frames', 'slow_decodes', 'slow_outputs', 'rx_gaps']
+const idle = ['idle0_pct', 'idle1_pct']
+const fields = new Set([...counts, ...idle, 'speech_id', 'speech_start', 'max_decode_us', 'speech_max_decode_us',
+  ...ram, ...drops, ...underruns, ...[...drops, ...underruns].flatMap(k => [k + '_total', k + '_delta']),
   'internal_min', 'internal_min_free', 'internal_largest', 'min_free_internal', 'min_internal_free',
   'free_heap', 'largest_internal', 'internal_min_bytes', 'internal_largest_bytes',
   'decode_queue', 'decode_queue_size', 'decode_queue_depth', 'decode_queue_len', 'decode_q', 'decode_queue_max',
   'playback_queue', 'playback_queue_size', 'playback_q', 'play_q', 'output_queue',
   'psram_free', 'ws_reconnects', 'ws_send_failures', 'rssi', 'wifi_rssi', 'rssi_dbm', 'uptime_ms', 'seq',
-  'speaking', 'received_frames', 'decoded_frames', 'played_frames'])
+  'speaking', 'decoded_frames'])
 function diagnostic(m, ts) {
   const row = { ts, type: 'diag' }
   for (const [key, value] of Object.entries(m)) {
-    if (fields.has(key) && (Number.isFinite(value) || typeof value === 'boolean' || (key === 'rssi' && value === null))) row[key] = value
+    if (fields.has(key) && (Number.isFinite(value) || typeof value === 'boolean' || ((key === 'rssi' || idle.includes(key)) && value === null))) row[key] = value
   }
   return row
 }
@@ -64,7 +67,10 @@ export async function createMetrics(config, log) {
     if (row.source === 'ack' && row.reply_s != null) { totals.acks++; totals.ack_ms += Math.round(row.reply_s * 1000) }
     if (row.diag.samples) totals.with_diag++
     totals.min_internal_free = minimum(totals.min_internal_free, row.diag.min_internal_free)
-    for (const key of ['dropped', 'underruns']) {
+    if (row.diag.complete === false) return
+    for (const key of idle) totals[key] = minimum(totals[key], row.diag[key])
+    if (row.diag.max_decode_us != null) totals.max_decode_us = Math.max(totals.max_decode_us ?? 0, row.diag.max_decode_us)
+    for (const key of ['dropped', 'underruns', ...counts]) {
       if (row.diag[key] != null) totals[key] = (totals[key] ?? 0) + row.diag[key]
     }
   }
@@ -101,19 +107,46 @@ export async function createMetrics(config, log) {
     saveError(row)
     log('websocket', code, `累計 ${wsCount} 回`)
   }
-  let active
+  // tts stop の後に届く本体の最終値を同じ接続・発話にだけ足す。
+  let active, pending
+  function flush() {
+    if (!pending) return
+    clearTimeout(pending.timer)
+    record(pending.row)
+    saveSpeech(pending.row)
+    pending = undefined
+  }
   function receive(session, m) {
     const row = diagnostic(m, new Date().toISOString())
     remember(diagnostics, row)
     saveDiag(row)
-    const previous = session.diagCounters ??= {}
-    const summary = active?.diag
+    const waiting = pending && pending.item.session === session && pending.row.diag.speech_id === row.speech_id
+    const item = waiting ? pending.item : active
+    const summary = item?.diag
+    let previous = session.diagCounters ??= {}
+    if (row.speech_id != null || summary?.speech_id != null) {
+      if (!summary || !row.speech_id) return
+      if (row.speech_start && summary.speech_id == null) {
+        item.session = session
+        item.counters = {}
+        summary.speech_id = row.speech_id
+        summary.complete = false
+      }
+      if (item.session !== session || row.speech_id !== summary.speech_id || summary.complete) return
+      previous = item.counters
+      if (row.speaking === false) summary.complete = true
+    }
     if (summary) {
       summary.samples++
       summary.min_internal_free = minimum(summary.min_internal_free, first(row, ram))
+      for (const key of idle) summary[key] = minimum(summary[key], row[key])
+      // 起動以来の最大値では、短い発話の差を比較できない。
+      if (row.speech_max_decode_us != null) summary.max_decode_us = row.speech_max_decode_us
     }
     counter(row, drops, previous, 'dropped', summary)
     counter(row, underruns, previous, 'underruns', summary)
+    for (const key of counts) counter(row, [key], previous, key, summary)
+    if (waiting && summary.complete) flush()
   }
   function begin(source, origin = performance.now()) {
     return { source, origin, id: randomUUID(), frames: 0, maxLate: 0,
@@ -146,6 +179,11 @@ export async function createMetrics(config, log) {
       send_s: seconds(item.last - item.first), max_late_ms: item.maxLate, first_frame_s,
       reply_s: ['reply', 'ack', 'measure_reply'].includes(source) ? first_frame_s : null,
       ...item.timing, diag }
+    flush()
+    if (!interrupted && diag.complete === false) {
+      pending = { row, item, timer: setTimeout(flush, 4000).unref() }
+      return
+    }
     record(row)
     saveSpeech(row)
   }

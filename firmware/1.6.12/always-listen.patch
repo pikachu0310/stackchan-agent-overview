@@ -1,0 +1,319 @@
+diff --git a/main/application.cc b/main/application.cc
+index eddd8b3..2263cef 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -182,8 +182,11 @@ void Application::Run() {
+     // Set the priority of the main task to 10
+     vTaskPrioritySet(nullptr, 10);
+ #ifdef STACKCHAN_WS_DIAG
+-    constexpr int64_t kDiagPeriodUs = 30'000'000;
+-    int64_t next_diag = esp_timer_get_time() + kDiagPeriodUs;
++    constexpr int64_t kQuietUs = 30'000'000;
++    constexpr int64_t kSpeakingUs = 5'000'000;
++    int64_t next_diag = esp_timer_get_time() + kQuietUs;
++    bool was_speaking = false;
++    bool speech_open = false;
+ #endif
+ 
+     const EventBits_t ALL_EVENTS =
+@@ -221,6 +224,30 @@ void Application::Run() {
+             HandleStateChangedEvent();
+         }
+ 
++#ifdef STACKCHAN_WS_DIAG
++        // Bracket even a short utterance. Stop may precede the final I2S write:
++        // keep the final sample pending until the output task has drained.
++        if (bits & (MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_CLOCK_TICK)) {
++            const auto state = GetDeviceState();
++            const bool speaking = state == kDeviceStateSpeaking;
++            const bool begin = speaking && !was_speaking;
++            const bool end = speech_open && !speaking && audio_service_.IsPlaybackIdle();
++            was_speaking = speaking;
++            if (begin) speech_open = true;
++            const int64_t now = esp_timer_get_time();
++            if (begin || end || now >= next_diag) {
++                const int64_t period = speaking ? kSpeakingUs : kQuietUs;
++                if (begin || end) next_diag = now + period;
++                else next_diag += ((now - next_diag) / period + 1) * period;
++                // Activation creates protocol_ on another task.
++                const bool ready = state == kDeviceStateIdle || state == kDeviceStateListening ||
++                                   speaking || state == kDeviceStateNotifying;
++                stackchan_ws::Report(ready ? protocol_.get() : nullptr,
++                                     audio_service_.SpeechSnapshot(begin), speech_open, begin, end);
++                if (end) speech_open = false;
++            }
++        }
++#endif
+         if (bits & MAIN_EVENT_PLAYBACK_DRAINED) {
+             if (audio_service_.IsPlaybackIdle()) {
+                 notify_player_.OnPlaybackDrained();
+@@ -298,18 +325,7 @@ void Application::Run() {
+             auto display = Board::GetInstance().GetDisplay();
+             display->UpdateStatusBar();
+ 
+-#ifdef STACKCHAN_WS_DIAG
+-            // clock_ticks_ resets on every state change. Keep an independent deadline.
+-            const int64_t now = esp_timer_get_time();
+-            if (now >= next_diag) {
+-                next_diag += ((now - next_diag) / kDiagPeriodUs + 1) * kDiagPeriodUs;
+-                const auto state = GetDeviceState();
+-                // Activation creates protocol_ on a different task. Only touch it after activation.
+-                const bool ready = state == kDeviceStateIdle || state == kDeviceStateListening ||
+-                                   state == kDeviceStateSpeaking || state == kDeviceStateNotifying;
+-                stackchan_ws::Report(ready ? protocol_.get() : nullptr);
+-            }
+-#else
++#ifndef STACKCHAN_WS_DIAG
+             // Print debug info every 10 seconds
+             if (clock_ticks_ % 10 == 0) {
+                 SystemInfo::PrintHeapStats();
+@@ -592,7 +608,7 @@ void Application::InitializeProtocol() {
+ 
+     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
+         if (GetDeviceState() == kDeviceStateSpeaking) {
+-            audio_service_.PushPacketToDecodeQueue(std::move(packet));
++            audio_service_.PushPacketToDecodeQueue(std::move(packet), false, esp_timer_get_time());
+         }
+     });
+ 
+diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
+index 83a2186..718a9e1 100644
+--- a/main/audio/audio_service.cc
++++ b/main/audio/audio_service.cc
+@@ -355,6 +355,9 @@ void AudioService::AudioInputTask() {
+ void AudioService::AudioOutputTask() {
+     while (true) {
+         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
++#ifdef STACKCHAN_WS_DIAG
++        const bool waited = audio_playback_queue_.empty();
++#endif
+         audio_queue_cv_.wait(
+             lock, [this]() { return !audio_playback_queue_.empty() || service_stopped_.load(); });
+         if (service_stopped_.load()) {
+@@ -363,6 +366,9 @@ void AudioService::AudioOutputTask() {
+ 
+         auto task = std::move(audio_playback_queue_.front());
+         audio_playback_queue_.pop_front();
++#ifdef STACKCHAN_WS_DIAG
++        speech_.OutputReady(task.speech_id, waited);
++#endif
+         output_in_flight_ = true;
+         audio_queue_cv_.notify_all();
+         lock.unlock();
+@@ -377,7 +383,13 @@ void AudioService::AudioOutputTask() {
+             callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
+         }
+ 
++#ifdef STACKCHAN_WS_DIAG
++        const auto output_start = esp_timer_get_time();
++#endif
+         codec_->OutputData(task.pcm);
++#ifdef STACKCHAN_WS_DIAG
++        const uint32_t output_us = esp_timer_get_time() - output_start;
++#endif
+ 
+         /* Update the last output time */
+         last_output_time_ = std::chrono::steady_clock::now();
+@@ -393,6 +405,9 @@ void AudioService::AudioOutputTask() {
+             }
+             timestamp_queue_.push_back(task.timestamp);
+         }
++#endif
++#ifdef STACKCHAN_WS_DIAG
++        speech_.Output(task.speech_id, output_us);
+ #endif
+         output_in_flight_ = false;
+         notify_drained = MarkPlaybackDrainedLocked();
+@@ -432,6 +447,10 @@ void AudioService::OpusCodecTask() {
+             AudioTask task;
+             task.type = kAudioTaskTypeDecodeToPlaybackQueue;
+             task.timestamp = packet->timestamp;
++#ifdef STACKCHAN_WS_DIAG
++            task.speech_id = packet->speech_id;
++            uint32_t decode_us = 0;
++#endif
+             task.playback_id = packet->playback_id;
+             task.media_position_ms = packet->media_position_ms;
+ 
+@@ -452,7 +471,13 @@ void AudioService::OpusCodecTask() {
+                 };
+                 esp_audio_dec_info_t dec_info = {};
+                 std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
++#ifdef STACKCHAN_WS_DIAG
++                const auto decode_start = esp_timer_get_time();
++#endif
+                 auto ret = esp_opus_dec_decode(opus_decoder_, &raw, &out_frame, &dec_info);
++#ifdef STACKCHAN_WS_DIAG
++                decode_us = esp_timer_get_time() - decode_start;
++#endif
+                 decoder_lock.unlock();
+                 if (ret == ESP_AUDIO_ERR_OK) {
+                     task.pcm.resize(out_frame.decoded_size / sizeof(int16_t));
+@@ -478,6 +503,9 @@ void AudioService::OpusCodecTask() {
+             }
+ 
+             lock.lock();
++#ifdef STACKCHAN_WS_DIAG
++            speech_.Decode(task.speech_id, decode_us);
++#endif
+             if (decoded && generation == playback_generation_ && !service_stopped_.load()) {
+                 audio_playback_queue_.push_back(std::move(task));
+             }
+@@ -635,8 +663,23 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
+     }
+ }
+ 
+-bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait) {
++#ifdef STACKCHAN_WS_DIAG
++SpeechDiagnostics AudioService::SpeechSnapshot(bool begin) {
++    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
++    if (begin) speech_.Begin();
++    return speech_;
++}
++#endif
++
++bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait,
++                                           int64_t received_us) {
+     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
++#ifdef STACKCHAN_WS_DIAG
++    if (received_us >= 0) {
++        speech_.Receive(received_us);
++        packet->speech_id = speech_.speech_id;
++    }
++#endif
+     const uint32_t generation = playback_generation_;
+     if (Packets().decode.size() >= MAX_DECODE_PACKETS_IN_QUEUE) {
+         if (wait) {
+@@ -645,6 +688,9 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
+                        Packets().decode.size() < MAX_DECODE_PACKETS_IN_QUEUE;
+             });
+         } else {
++#ifdef STACKCHAN_WS_DIAG
++            if (received_us >= 0) ++speech_.decode_drops;
++#endif
+             return false;
+         }
+     }
+diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
+index 3fa363d..7e57663 100644
+--- a/main/audio/audio_service.h
++++ b/main/audio/audio_service.h
+@@ -24,6 +24,9 @@
+ #include "fixed_queue.h"
+ #include "ogg_demuxer.h"
+ #include "protocol.h"
++#ifdef STACKCHAN_WS_DIAG
++#include "speech_diagnostics.h"
++#endif
+ 
+ /*
+  * There are two types of audio data flow:
+@@ -101,6 +104,9 @@ struct AudioTask {
+     uint32_t timestamp = 0;
+     uint32_t playback_id = 0;
+     uint32_t media_position_ms = 0;
++#ifdef STACKCHAN_WS_DIAG
++    uint32_t speech_id = 0;
++#endif
+ };
+ 
+ struct DebugStatistics {
+@@ -141,7 +147,11 @@ public:
+ 
+     void SetCallbacks(AudioServiceCallbacks& callbacks);
+ 
+-    bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
++    bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false,
++                                 int64_t received_us = -1);
++#ifdef STACKCHAN_WS_DIAG
++    SpeechDiagnostics SpeechSnapshot(bool begin);
++#endif
+     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
+     void PlaySound(const std::string_view& sound);
+     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
+@@ -179,6 +189,9 @@ private:
+     TaskHandle_t audio_output_task_handle_ = nullptr;
+     TaskHandle_t opus_codec_task_handle_ = nullptr;
+     std::mutex audio_queue_mutex_;
++#ifdef STACKCHAN_WS_DIAG
++    SpeechDiagnostics speech_;
++#endif
+     std::condition_variable audio_queue_cv_;
+     // Testing records up to AUDIO_TESTING_MAX_DURATION_MS, then swaps into the
+     // decode queue. Both queues must share this capacity so swap() is valid.
+diff --git a/main/audio/speech_diagnostics.h b/main/audio/speech_diagnostics.h
+new file mode 100644
+index 0000000..5b489a1
+--- /dev/null
++++ b/main/audio/speech_diagnostics.h
+@@ -0,0 +1,56 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++
++// Protected by AudioService's queue mutex. The three audio tasks already hold
++// it at each update. Snapshots are taken on main, never during a codec call.
++struct SpeechDiagnostics {
++    uint32_t speech_id = 0;
++    uint32_t received_frames = 0;
++    uint32_t played_frames = 0;
++    uint32_t decode_drops = 0;
++    uint32_t output_underruns = 0;
++    uint32_t slow_decodes = 0;
++    uint32_t max_decode_us = 0;
++    uint32_t speech_max_decode_us = 0;
++    uint32_t slow_outputs = 0;
++    uint32_t rx_gaps = 0;
++
++    void Begin() {
++        if (++speech_id == 0) ++speech_id;  // 0 marks a local sound, not TTS.
++        last_rx_us_ = -1;
++        previous_output_ = 0;
++        speech_max_decode_us = 0;
++    }
++
++    void Receive(int64_t now) {
++        ++received_frames;
++        if (last_rx_us_ >= 0 && now - last_rx_us_ > 150000) ++rx_gaps;
++        last_rx_us_ = now;
++    }
++
++    void Decode(uint32_t id, uint32_t us) {
++        if (!id || id != speech_id) return;
++        if (us > 30000) ++slow_decodes;
++        max_decode_us = std::max(max_decode_us, us);
++        speech_max_decode_us = std::max(speech_max_decode_us, us);
++    }
++
++    void OutputReady(uint32_t id, bool waited) {
++        // A wait is confirmed only by another frame of the same utterance.
++        // Do not count the first wait, normal end of speech, or local sounds.
++        if (waited && id && id == speech_id && previous_output_ == id) ++output_underruns;
++        previous_output_ = id;
++    }
++
++    void Output(uint32_t id, uint32_t us) {
++        if (!id || id != speech_id) return;
++        ++played_frames;
++        if (us > 120000) ++slow_outputs;
++    }
++
++private:
++    int64_t last_rx_us_ = -1;
++    uint32_t previous_output_ = 0;
++};
+diff --git a/main/protocols/protocol.h b/main/protocols/protocol.h
+index 49c2b98..923a630 100644
+--- a/main/protocols/protocol.h
++++ b/main/protocols/protocol.h
+@@ -14,6 +14,9 @@ struct AudioStreamPacket {
+     uint32_t playback_id = 0;
+     uint32_t media_position_ms = 0;
+     std::vector<uint8_t> payload;
++#ifdef STACKCHAN_WS_DIAG
++    uint32_t speech_id = 0;
++#endif
+ };
+ 
+ struct BinaryProtocol2 {

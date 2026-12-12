@@ -1,0 +1,147 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3982a6e..5dd61a2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -7,7 +7,7 @@ if(CMAKE_GENERATOR MATCHES "^Ninja")
+     set(CMAKE_NINJA_FORCE_RESPONSE_FILE TRUE CACHE INTERNAL "Use Ninja response files")
+ endif()
+ 
+-set(PROJECT_VER "1.6.9")
++set(PROJECT_VER "1.6.11")
+ add_definitions(-DFIRMWARE_VERSION=\"${PROJECT_VER}\")
+ 
+ # Add this line to disable the specific warning
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index 997c327..8a9f56f 100644
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -337,8 +337,8 @@ idf_component_register(SRCS ${SOURCES}
+ # EspTcp is private to the pinned 78/esp-ml307 component. Only the board adapter needs it.
+ idf_component_get_property(ML307_DIR 78__esp-ml307 COMPONENT_DIR)
+ set_property(SOURCE hal/board/stackchan_ws.cc APPEND PROPERTY COMPILE_OPTIONS "-I${ML307_DIR}/src/esp")
+-set_property(SOURCE "${XIAOZHI_MAIN_DIR}/application.cc" "${XIAOZHI_MAIN_DIR}/protocols/websocket_protocol.cc"
+-             APPEND PROPERTY COMPILE_DEFINITIONS STACKCHAN_WS_DIAG=1)
++# Packet and task layouts must agree across all translation units.
++target_compile_definitions(${COMPONENT_LIB} PUBLIC STACKCHAN_WS_DIAG=1)
+ 
+ target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_23)
+ target_compile_options(${COMPONENT_LIB} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++23>)
+diff --git a/main/hal/board/stackchan_ws.cc b/main/hal/board/stackchan_ws.cc
+index 202cd6a..c8c8cd1 100644
+--- a/main/hal/board/stackchan_ws.cc
++++ b/main/hal/board/stackchan_ws.cc
+@@ -1,6 +1,12 @@
+ #include "stackchan_ws.h"
+ 
+ #include <atomic>
++#include <algorithm>
++#include <esp_timer.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++#include <freertos/idf_additions.h>
++#include "speech_diagnostics.h"
+ #include <cstdio>
+ #include <esp_heap_caps.h>
+ #include <esp_log.h>
+@@ -70,7 +76,27 @@ void OnServerHello()
+     ++sessions;
+ }
+ 
+-void Report(Protocol* protocol)
++// As in SystemInfo::PrintTaskCpuUsage, 100% is both cores together.
++// Only read the two idle counters. No task enumeration, sleep or allocation.
++static void IdlePercent(char (&cpu)[2][8], bool begin)
++{
++    static uint32_t last[2]{};
++    static int64_t previous = 0;
++    const int64_t now = esp_timer_get_time();
++    const auto elapsed = now - previous;
++    for (int core = 0; core < 2; ++core) {
++        const uint32_t current = ulTaskGetIdleRunTimeCounterForCore(core);
++        const uint32_t delta = current - last[core];  // unsigned counter wrap
++        if (!begin && previous && elapsed >= 100000 && elapsed < UINT32_MAX) {
++            const unsigned pct = std::min<uint64_t>(50, (uint64_t(delta) * 50 + elapsed / 2) / elapsed);
++            snprintf(cpu[core], sizeof(cpu[core]), "%u", pct);
++        }
++        last[core] = current;
++    }
++    previous = now;
++}
++
++void Report(Protocol* protocol, const SpeechDiagnostics& speech, bool open, bool begin, bool end)
+ {
+     multi_heap_info_t internal{};
+     heap_caps_get_info(&internal, MALLOC_CAP_INTERNAL);
+@@ -80,18 +106,47 @@ void Report(Protocol* protocol)
+         snprintf(rssi, sizeof(rssi), "%d", dbm);
+     }
+ 
+-    char line[256];
+-    const int len = snprintf(line, sizeof(line),
+-                             "{\"type\":\"diag\",\"internal_free\":%u,\"internal_min\":%u,"
+-                             "\"internal_largest\":%u,\"psram_free\":%u,\"ws_reconnects\":%u,"
+-                             "\"ws_send_failures\":%u,\"rssi\":%s}",
+-                             unsigned(internal.total_free_bytes), unsigned(internal.minimum_free_bytes),
+-                             unsigned(internal.largest_free_block), unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+-                             sessions ? sessions - 1 : 0, send_failures.load(std::memory_order_relaxed), rssi);
++    char cpu[2][8] = {"null", "null"};
++    IdlePercent(cpu, begin);
++    const unsigned psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
++    const unsigned failures = send_failures.load(std::memory_order_relaxed);
++    char line[768];
++    const int len = snprintf(
++        line, sizeof(line),
++        "{\"type\":\"diag\",\"internal_free\":%u,\"internal_min\":%u,"
++        "\"internal_largest\":%u,\"psram_free\":%u,\"ws_reconnects\":%u,"
++        "\"ws_send_failures\":%u,\"rssi\":%s,\"speech_id\":%u,\"speaking\":%s,"
++        "\"speech_start\":%s,\"received_frames\":%u,\"played_frames\":%u,"
++        "\"decode_drops\":%u,\"output_underruns\":%u,\"slow_decodes\":%u,"
++        "\"max_decode_us\":%u,\"speech_max_decode_us\":%u,\"slow_outputs\":%u,"
++        "\"rx_gaps\":%u,\"idle0_pct\":%s,\"idle1_pct\":%s}",
++        unsigned(internal.total_free_bytes), unsigned(internal.minimum_free_bytes),
++        unsigned(internal.largest_free_block), psram,
++        sessions ? sessions - 1 : 0, failures, rssi,
++        open ? unsigned(speech.speech_id) : 0, open && !end ? "true" : "false", begin ? "true" : "false",
++        unsigned(speech.received_frames), unsigned(speech.played_frames),
++        unsigned(speech.decode_drops), unsigned(speech.output_underruns), unsigned(speech.slow_decodes),
++        unsigned(speech.max_decode_us), open ? unsigned(speech.speech_max_decode_us) : 0,
++        unsigned(speech.slow_outputs), unsigned(speech.rx_gaps), cpu[0], cpu[1]);
+     if (len <= 0 || size_t(len) >= sizeof(line)) {
+         return;
+     }
+-    ESP_LOGI("diag", "%s", line);
++    // UART0 polls for FIFO space at 115200 baud. Printing the full JSON
++    // while playing can stall CPU0 for tens of ms, biasing slow_decodes.
++    if (open && !end) {
++        ESP_LOGI("diag", "#%u%c ram=%u/%u/%u ps=%u ws=%u/%u dbm=%s rx=%u/%u "
++                 "d=%u u=%u dec=%u/%u/%u o=%u g=%u i=%s/%s",
++                 unsigned(speech.speech_id), begin ? '+' : '*',
++                 unsigned(internal.total_free_bytes), unsigned(internal.minimum_free_bytes),
++                 unsigned(internal.largest_free_block), psram, sessions ? sessions - 1 : 0,
++                 failures, rssi, unsigned(speech.received_frames), unsigned(speech.played_frames),
++                 unsigned(speech.decode_drops), unsigned(speech.output_underruns),
++                 unsigned(speech.slow_decodes), unsigned(speech.max_decode_us),
++                 unsigned(speech.speech_max_decode_us), unsigned(speech.slow_outputs),
++                 unsigned(speech.rx_gaps), cpu[0], cpu[1]);
++    } else {
++        ESP_LOGI("diag", "%s", line);
++    }
+     if (protocol) {
+         protocol->SendDiagnostics(line, len);
+     }
+diff --git a/main/hal/board/stackchan_ws.h b/main/hal/board/stackchan_ws.h
+index 1440dfa..57cd786 100644
+--- a/main/hal/board/stackchan_ws.h
++++ b/main/hal/board/stackchan_ws.h
+@@ -2,9 +2,10 @@
+ 
+ class NetworkInterface;
+ class Protocol;
++struct SpeechDiagnostics;
+ 
+ namespace stackchan_ws {
+ NetworkInterface* Network();
+ void OnServerHello();
+-void Report(Protocol* protocol);
++void Report(Protocol* protocol, const SpeechDiagnostics& speech, bool open, bool begin, bool end);
+ }  // namespace stackchan_ws

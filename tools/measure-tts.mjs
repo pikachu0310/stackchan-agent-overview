@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { TEST_TEXT } from '../speech-metrics.mjs'
 
@@ -30,13 +31,24 @@ async function main() {
     if (i === 0 && !Array.isArray((await request('/metrics?n=1')).speech)) throw new Error('計測に対応したサーバーが必要です')
     console.log(`${i + 1}/${n} 回目を読み上げます`)
     const { metric_id } = await request('/tool', { name: 'say', arguments: { text: TEST_TEXT } })
-    const { speech } = await request('/metrics?n=20')
-    const row = speech.find(m => m.source === 'say' && m.id === metric_id)
+    let row
+    const until = performance.now() + 5000
+    do {
+      const { speech } = await request('/metrics?n=20')
+      row = speech.find(m => m.source === 'say' && m.id === metric_id)
+      if (row) break
+      await delay(150)
+    } while (performance.now() < until)
     if (!row || row.interrupted) {
       if (!(await request('/health')).connected) throw new Error('本体がつながっていません')
       throw new Error('送信が完了していません。サーバーの読み上げログを確認してください')
     }
-    rows.push({ '出力不足(回)': row.diag.underruns, '破棄(枚)': row.diag.dropped, '最小RAM(B)': row.diag.min_internal_free,
+    const d = row.diag
+    if (d.complete === false) throw new Error('本体の再生終了時の診断が届きませんでした。この回は比較できません')
+    rows.push({ drop: d.dropped, underrun: d.underruns, 'slow decode': d.slow_decodes,
+      '最大(ms)': d.max_decode_us == null ? null : d.max_decode_us / 1000, 'slow out': d.slow_outputs,
+      'rx gap': d.rx_gaps, '送信': row.frames, '受信': d.received_frames, '再生': d.played_frames,
+      '最小RAM(B)': d.min_internal_free,
       '開始待ち(s)': row.first_frame_s, '音声(s)': row.audio_s, '送信(s)': row.send_s, '最大遅れ(ms)': row.max_late_ms })
     if (!i) console.log(`${row.format} ${row.sample_rate} Hz / ${row.frame_ms} ms / AHEAD ${row.ahead}`)
   }
