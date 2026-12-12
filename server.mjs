@@ -339,13 +339,16 @@ async function transcribeLocal(pcm, preview) {
   whisperBusy++
   try {
     const text = await whisper(pcm, preview, true)
-    // Whisper は物音だけでも prompt をそのまま返すことがある。名前だけのときは
-    // ヒントなしでも呼びかけに聞こえるかを確かめる。途中の判定では同じ期限を使う。
-    if (text.replace(/[\s\p{P}ー〜~]/gu, '') !== 'スタックちゃん') return text
+    // Whisper は物音だけでも prompt を元に名前を作ることがある（「スタックちゃんとしてもらえたら」など。
+    // 12/12 夜、静かな部屋で 1 時間に数十回起きた）。名前が出たら、ヒントなしでも名前に聞こえるかを確かめる。
+    // 途中の判定では同じ期限を使う。
+    if (!NAME_RE.test(text)) return text
     const plain = await whisper(pcm, preview, false)
     // 雑音下での単独呼びかけ。ヒントありで名前そのもの、なしでも近い音だけのときに限る。
-    if (!wakeBaseline && plain.replace(/[\s\p{P}ー〜~]/gu, '') === 'スタッフさん') return text
-    if (!NAME_RE.test(plain)) log('名前だけの聞き取りを再確認し見送り')
+    const bare = text.replace(/[\s\p{P}ー〜~]/gu, '') === 'スタックちゃん'
+    if (bare && !wakeBaseline && plain.replace(/[\s\p{P}ー〜~]/gu, '') === 'スタッフさん') return text
+    if (NAME_RE.test(plain)) return bare ? plain : text
+    log('名前の聞き取りを再確認し見送り', JSON.stringify(text), '→', JSON.stringify(plain))
     return plain
   } finally { whisperBusy-- }
 }
