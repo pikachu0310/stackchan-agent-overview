@@ -134,7 +134,11 @@ async function onJson(s, m) {
       if (r?.tools) { s.tools = r.tools.map(t => t.name); if (!s.toolsLogged) { s.toolsLogged = true; log('本体の道具', s.tools.join(' ')) } }
     }
   } else if (m.type === 'listen') {
-    if (m.state === 'start') { s.listening = true; s.lastActivity = Date.now(); resetEar(s) }
+    if (m.state === 'start') {
+      s.listening = true; s.lastActivity = Date.now(); resetEar(s)
+      // 最初に聞けるようになった時点でプロセスだけ先に起動。会話の読み込みと送信は ask まで待つ。
+      if (s === dev && !brain) wake()
+    }
     else if (m.state === 'stop') { s.listening = false; endUtterance(s) }
     else if (m.state === 'detect') { log('呼びかけ', m.text); s.lastActivity = Date.now() }
   } else if (m.type === 'abort') {
@@ -232,9 +236,13 @@ function endUtterance(s) {
   if (live) spend(audio.length / 32000)
   const order = ears = ears.then(async () => {
     if (dev !== s) return
+    const metric = metrics.begin('reply', heardAt)
+    metrics.mark(metric, 'stt_queue_s')
     let text = live ? await live.end().catch(e => { log('Google の聞き取り', e.message); return null }) : null
     if (u.hit && u.voiced - u.hit.voiced < 10) text = u.hit.text
+    metric.timing.stt = text == null ? 'whisper' : live ? 'gemini' : 'preview'
     if (text == null) text = await transcribeLocal(audio).catch(e => { log('この PC の聞き取りも失敗', e.message); return '' })
+    metrics.mark(metric, 'transcribed_s')
     if (dev !== s) return
     if (u.hit) {
       const match = NAME_RE.exec(text)
@@ -251,9 +259,9 @@ function endUtterance(s) {
     send(s, { type: 'stt', text })
     // 名前を呼ばれたら、考える前にすぐ返す（遠くや寝床からでも、聞こえたと分かるように。12/7 本人「寝る直前とかに遠くで話しかけた時とかの体験をよくしたい」）
     const nameOnly = NAME_RE.test(text) && !text.replace(NAME_RE_ALL, '').replace(/[\s\p{P}ー〜~]/gu, '')
-    if (nameOnly) { if (!turn && !pending.length) { ack('はーい', heardAt); note('スタックちゃん', 'はーい') }; afterVoice(() => faceUser('呼ばれた')); return }
+    if (nameOnly) { if (!turn && !pending.length) { ack('はーい', metric); note('スタックちゃん', 'はーい') }; afterVoice(() => faceUser('呼ばれた')); return }
     if (asleep) { ack(); afterVoice(() => faceUser('呼ばれた')) }
-    heard(text, heardAt)
+    heard(text, metric)
   })
   order.catch(e => log(e))
 }
@@ -366,9 +374,9 @@ let brain, turn, pending = [], pendingSince = '', brainFull = false
 const FILLER = /^[\s、。…ー~〜!?！？]*(?:えっと|えーと|ええと|えー|あの|あのー|うーん|んー|うん|まあ|なんか|そうだな|そうだね)[\s、。…ー~〜!?！？]*$/
 let fillerWait
 let lastTalkAt = 0 // 本人が名前を呼んで話した最後の時刻（寝たかどうかの手がかり。sleep.mjs）
-let pendingHeardAt
-function heard(text, heardAt) {
-  pendingHeardAt = heardAt
+let pendingMetric
+function heard(text, metric) {
+  pendingMetric = metric // 続きが来たら最後に話し終えたときから測る
   lastTalkAt = Date.now()
   if (!pending.length) pendingSince = stamp()
   pending.push(text)
@@ -377,22 +385,27 @@ function heard(text, heardAt) {
   if (turn && !turn.spoke) { turn.cancelled = true; interrupt() } // 考えている途中で続きを話された。まとめて答え直す
   ask()
 }
-function ask() {
-  if (!pending.length || turn) return
-  if (!brain || brainFull) wake()
-  const q = pending.join(' ')
+function ask(probe) {
+  if ((!pending.length && !probe) || turn) return
+  if (!brain || brainFull || (brain.probe && !probe)) wake()
+  const q = probe?.text ?? pending.join(' ')
+  const metric = probe?.metric ?? pendingMetric
+  Object.assign(metric.timing, { brain_cold: brain.fresh, tools: 0, model: BRAIN_MODEL })
+  metric.timing.brain_age_s = Math.round(performance.now() - brain.startedAt) / 1000
   pending = []
-  const t = turn = { q, text: '', said: 0, voice: epoch, spoke: false, metric: metrics.begin('reply', pendingHeardAt) }
+  const t = turn = { q, text: '', said: 0, voice: epoch, spoke: false, metric, probe: !!probe }
   // 考えている間の顔。すぐ答えが来るときは出さない（顔がぱっと替わってちらつかないように）。答えの最初の表情か、黙るときの neutral で戻る
   setTimeout(() => { if (turn === t && !t.emotion && dev) send(dev, { type: 'llm', emotion: 'doubtful', text: '' }) }, 800)
   const head = `[${new Date().toLocaleString('ja-JP', { dateStyle: 'short', timeStyle: 'short' })}]`
   let content = `${head}\n本人: ${q}`
   if (brain.fresh) { // 頭が新しいときは、最近の会話を先に読ませる（前の頭の分も忘れない）
     brain.fresh = false
-    const past = recent(pendingSince || stamp())
+    brain.probe = !!probe
+    const past = recent(probe ? stamp() : pendingSince || stamp())
     if (past) content = `（ここまでの会話の記録。古い順。もっと前は recall で探せる）\n${past}\n\n${content}`
   }
   brain.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n')
+  metrics.mark(metric, 'asked_s')
 }
 function interrupt() {
   brain?.stdin.write(JSON.stringify({ type: 'control_request', request_id: String(Date.now()), request: { subtype: 'interrupt' } }) + '\n')
@@ -406,6 +419,18 @@ function say(t, final) { // 文が1つできるたびに読み上げる
     if (dev) send(dev, { type: 'llm', emotion: EMOTIONS.includes(t.emotion) ? t.emotion : 'neutral', text: '' })
   }
   const open = t.text.split('【')[0], rest = open.slice(t.said)
+  if (!t.spoke) {
+    // 最初の文だけ。短い相づちでは切らず、続きが見えた読点で合成に入る。
+    const first = rest.split(/[。！？!?\n]/, 1)[0]
+    const comma = first.indexOf('、', 10)
+    if (comma >= 0 && first.length - comma > 4) {
+      t.said += comma + 1
+      t.spoke = true
+      t.metric.timing.split_first = true
+      speak(first.slice(0, comma + 1).trim(), t.voice, t.metric)
+      return say(t, final)
+    }
+  }
   const end = final ? rest.length : Math.max(...[...'。！？!?\n'].map(c => rest.lastIndexOf(c))) + 1
   if (end < 1) return
   t.said += end
@@ -414,8 +439,13 @@ function say(t, final) { // 文が1つできるたびに読み上げる
 function finish() {
   const t = turn
   turn = undefined
-  if (t.cancelled) { pending.unshift(t.q); return ask() }
+  if (t.cancelled) { if (!t.probe) pending.unshift(t.q); return ask() }
+  metrics.mark(t.metric, 'answer_done_s')
   say(t, true)
+  if (t.probe) { // 測定を会話や頼まれごととして保存しない
+    speaking = speaking.then(drained).then(() => { if (t.voice === epoch && ttsOn) endTts() })
+    return ask()
+  }
   const answer = t.text.split('【')[0].replace(/^\s*\[[a-z]+\]\s*/, '').trim()
   const tag = name => t.text.match(new RegExp(`【${name}】([^【]*)`))?.[1].replace(/\s+/g, ' ').trim()
   const order = tag('(?:頼まれごと|相棒へ)'), memo = tag('改善メモ')
@@ -438,14 +468,16 @@ function finish() {
   }
   ask()
 }
+const BRAIN_MODEL = 'claude-opus-5-5'
 function wake() {
   brain?.kill()
   brainFull = false
   const mcpConfig = JSON.stringify({ mcpServers: { stackchan: { command: 'node', args: [fileURLToPath(new URL('tools.mjs', import.meta.url))], env: { STACKCHAN_PORT: String(PORT) } } } })
-  const b = brain = spawn('claude', ['-p', '--model', 'claude-opus-5-5', '--effort', 'low', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages', '--verbose',
+  const b = brain = spawn('claude', ['-p', '--model', BRAIN_MODEL, '--effort', 'low', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages', '--verbose',
     '--strict-mcp-config', '--mcp-config', mcpConfig, '--tools', 'WebSearch', '--allowedTools', 'WebSearch,mcp__stackchan',
     '--setting-sources', '', '--no-session-persistence', '--system-prompt', PROMPT], { env: { ...process.env }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
   b.fresh = true
+  b.startedAt = performance.now()
   log('頭を起こした')
   createInterface({ input: b.stdout }).on('line', l => {
     if (b !== brain) return
@@ -454,17 +486,24 @@ function wake() {
     const u = m.type === 'assistant' && m.message?.usage
     if (u) { // 文脈が大きくなったら、次の発言から新しい頭に替える（記録を読ませるので話は続く）
       const size = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0)
+      if (turn) turn.metric.timing.input_tokens = size
       if (size > BRAIN_MAX && !brainFull) { brainFull = true; log('頭の文脈が大きくなった', size) }
     }
     if (!turn) return
+    if (m.type === 'system' && m.subtype === 'init') metrics.mark(turn.metric, 'brain_init_s')
+    if (m.event?.type === 'content_block_start' && m.event.content_block?.type === 'tool_use') turn.metric.timing.tools++
     const d = m.event?.delta
-    if (d?.type === 'text_delta' && !turn.cancelled) { turn.text += d.text; say(turn, false) }
+    if (d?.type === 'text_delta' && d.text && !turn.cancelled) {
+      metrics.mark(turn.metric, 'first_text_s')
+      turn.text += d.text
+      say(turn, false)
+    }
     if (m.type === 'assistant' && turn.text && !turn.text.endsWith('\n')) turn.text += '\n' // 道具の前後で文を切る
     if (m.type === 'result') { if (m.is_error && !turn.cancelled) log('Claude', m.subtype, m.result); finish() }
   })
   createInterface({ input: b.stderr }).on('line', l => log('claude stderr', l))
   b.stdin.on('error', log)
-  b.on('error', log).on('exit', code => { if (b === brain) { log('頭が止まった', code); brain = undefined; if (turn) { pending.unshift(turn.q); turn = undefined } } })
+  b.on('error', log).on('exit', code => { if (b === brain) { log('頭が止まった', code); brain = undefined; if (turn) { if (!turn.probe) pending.unshift(turn.q); turn = undefined } } })
 }
 
 // ---- 話す ----
@@ -483,24 +522,42 @@ let playEnd = 0
 const drained = async () => { const t = playEnd - Date.now(); if (t > 0) await delay(t) }
 // 声を鳴らし終えてからする（鳴らしている間に撮ったり首を動かしたりすると、本体の手が回らず音が途切れる）
 const afterVoice = fn => { speaking.then(drained).then(fn) }
-function speak(text, at, metric) {
-  if (at !== epoch) return
+async function synthesize(text, rate, { speaker, speed }, first) {
   const post = async (path, body) => {
     const r = await fetch(VOICEVOX + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(30_000) })
     if (!r.ok) throw new Error(`読み上げ ${r.status} ${path.split('?')[0]}`)
     return r
   }
-  play((async () => {
-    const { speaker, speed } = voice
-    const q = await (await post(`/audio_query?speaker=${speaker}&text=${encodeURIComponent(text)}`)).json()
-    const wav = Buffer.from(await (await post(`/synthesis?speaker=${speaker}`, JSON.stringify({ ...q, outputSamplingRate: OUT_RATE, outputStereo: false, speedScale: speed, pauseLengthScale: 0.9, prePhonemeLength: 0.05, postPhonemeLength: 0.15 }))).arrayBuffer())
-    return loudness(wav.subarray(wav.indexOf('data') + 8))
-  })(), text, at, metric)
+  const q = await (await post(`/audio_query?speaker=${speaker}&text=${encodeURIComponent(text)}`)).json()
+  if (first) metrics.mark(first, 'first_query_s')
+  const wav = Buffer.from(await (await post(`/synthesis?speaker=${speaker}`, JSON.stringify({ ...q, outputSamplingRate: rate, outputStereo: false, speedScale: speed, pauseLengthScale: 0.9, prePhonemeLength: 0.05, postPhonemeLength: 0.15 }))).arrayBuffer())
+  return loudness(wav.subarray(wav.indexOf('data') + 8))
 }
-function play(audio, text, at, metric) { // PCM を Opus にして本体へ流す。前の音が終わってから
-  audio.catch(() => {})
+function speak(text, at, metric) {
+  if (at !== epoch) return
+  const first = ++metric.timing.parts === 1
+  if (first) {
+    metrics.mark(metric, 'first_synth_start_s')
+    metric.timing.first_chars = text.length
+  }
+  // 先の文まで一斉に合成すると先頭と CPU を奪い合う。再生に入った文の次の一つだけ先に作る。
+  const previous = metric.nextPart, settings = { ...voice }
+  let release
+  metric.nextPart = new Promise(resolve => { release = resolve })
+  const audio = (async () => {
+    if (previous) await previous
+    if (at !== epoch) return
+    const pcm = await synthesize(text, OUT_RATE, settings, first ? metric : null)
+    if (first) metrics.mark(metric, 'first_synth_s')
+    return pcm
+  })()
+  play(audio, text, at, metric, release)
+}
+function play(audio, text, at, metric, release) { // PCM を Opus にして本体へ流す。前の音が終わってから
+  let readyAt
+  audio.then(() => { readyAt = Date.now() }, () => {})
   speaking = speaking.then(async () => {
-    const pcm = await audio
+    const pcm = await audio.finally(release)
     const s = dev
     if (at !== epoch || !s) return
     if (metric) metrics.start(metric)
@@ -515,7 +572,10 @@ function play(audio, text, at, metric) { // PCM を Opus にして本体へ流�
     }
     if (text) send(s, { type: 'tts', state: 'sentence_start', text })
     // 文の切れ目で次の合成が間に合わなかった時間も遅れに含める。
-    let late = metric?.frames ? Math.max(0, Date.now() - playEnd) : 0
+    const gap = metric?.frames ? Math.max(0, Date.now() - playEnd) : 0
+    if (gap) metric.timing.max_synth_late_ms = Math.max(metric.timing.max_synth_late_ms, readyAt - playEnd)
+    if (metric) metric.timing.max_gap_ms = Math.max(metric.timing.max_gap_ms, gap)
+    let late = gap
     if (playEnd < Date.now()) playEnd = Date.now()
     const n = Math.ceil(pcm.length / 2 / FRAME), t0 = Date.now()
     for (let i = 0; i < n; i++) {
@@ -524,8 +584,11 @@ function play(audio, text, at, metric) { // PCM を Opus にして本体へ流�
       if (f.length < FRAME * 2) f = Buffer.concat([f, Buffer.alloc(FRAME * 2 - f.length)])
       if (s.ws.readyState !== 1) return
       s.ws.send(Buffer.from(encoder.encode(f, FRAME)))
-      late = Math.max(late, Date.now() - playEnd)
-      if (metric) metrics.sent(metric, late)
+      const frameLate = Math.max(0, Date.now() - playEnd)
+      late = Math.max(late, frameLate)
+      if (metric) metrics.sent(metric, frameLate)
+      // 既に再生が追いついたら、遅れた分を一気に送って本体の待ち行列をあふれさせない。
+      if (frameLate >= FRAME_MS) playEnd += frameLate
       playEnd += FRAME_MS
       const wait = playEnd - AHEAD * FRAME_MS - Date.now()
       if (wait > 0) await delay(wait)
@@ -551,10 +614,10 @@ const BEEP = (() => {
   out.forEach((v, i) => pcm.writeInt16LE(Math.round(v * 32767), i * 2))
   return pcm
 })()
-function ack(text, heardAt) {
+function ack(text, metric) {
   const at = epoch
   if (dev) send(dev, { type: 'llm', emotion: 'happy', text: '' })
-  if (text) speak(text, at, metrics.begin('ack', heardAt))
+  if (text) { metric.source = 'ack'; speak(text, at, metric) }
   else play(Promise.resolve(CHIME), '', at)
   speaking = speaking.then(drained).then(() => { if (at === epoch && ttsOn && !turn?.spoke) endTts() })
 }
@@ -936,6 +999,24 @@ const server = http.createServer(async (req, res) => {
       if (!local && !(viaTail(req) && req.headers['x-stackchan-measure'] === '1')) return json(res, 403, { error: 'forbidden' })
       const { name, arguments: args } = JSON.parse((await body(req)).toString())
       if (!local && (name !== 'say' || args?.text !== TEST_TEXT)) return json(res, 403, { error: 'forbidden' })
+      if (name === 'measure_reply' && req.headers['x-stackchan-measure'] === '1') {
+        // ローカル専用。質問の音は本体に送らず、目覚ましや在席判定も操作しない。
+        const s = dev
+        const busy = () => !s || dev !== s || turn || pending.length || ttsOn || s.utt || (brain && !brain.fresh && !brain.probe)
+        if (measuring || busy()) return json(res, 409, { error: '未接続、会話中、または通常の頭を使用中' })
+        measuring++
+        try {
+          const question = 'スタックちゃん、朝の散歩が気持ちいい理由を、短く二つ教えて。'
+          const sample = await synthesize(question, 16000, { speaker: 3, speed: 1.1 })
+          const metric = metrics.begin('measure_reply')
+          metric.timing.stt = 'whisper'
+          const text = await transcribeLocal(sample)
+          metrics.mark(metric, 'transcribed_s')
+          if (!text.includes('散歩') || busy()) return json(res, 409, { error: '聞き取り失敗または会話中' })
+          ask({ text: question, metric }) // 認識の表記ゆれで比較条件を変えない
+          return json(res, 202, { metric_id: metric.id })
+        } finally { measuring-- }
+      }
       if (name === 'voice') { // 声の速さ・話者はサーバー側で変える
         if (args.speed) voice.speed = Math.min(1.6, Math.max(0.8, +args.speed))
         if (args.speaker !== undefined) voice.speaker = +args.speaker

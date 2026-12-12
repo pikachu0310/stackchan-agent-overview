@@ -52,7 +52,7 @@ function remember(list, row) {
 
 export async function createMetrics(config, log) {
   const diagnostics = [], speech = []
-  const totals = { count: 0, frames: 0, audio_ms: 0, replies: 0, reply_ms: 0, max_late_ms: 0,
+  const totals = { count: 0, frames: 0, audio_ms: 0, replies: 0, reply_ms: 0, acks: 0, ack_ms: 0, max_late_ms: 0,
     with_diag: 0, min_internal_free: null, dropped: null, underruns: null }
   function record(row) {
     remember(speech, row)
@@ -60,7 +60,8 @@ export async function createMetrics(config, log) {
     totals.frames += row.frames
     totals.audio_ms += row.frames * row.frame_ms
     totals.max_late_ms = Math.max(totals.max_late_ms, row.max_late_ms)
-    if (row.reply_s != null) { totals.replies++; totals.reply_ms += Math.round(row.reply_s * 1000) }
+    if (row.source === 'reply' && row.reply_s != null) { totals.replies++; totals.reply_ms += Math.round(row.reply_s * 1000) }
+    if (row.source === 'ack' && row.reply_s != null) { totals.acks++; totals.ack_ms += Math.round(row.reply_s * 1000) }
     if (row.diag.samples) totals.with_diag++
     totals.min_internal_free = minimum(totals.min_internal_free, row.diag.min_internal_free)
     for (const key of ['dropped', 'underruns']) {
@@ -116,7 +117,12 @@ export async function createMetrics(config, log) {
   }
   function begin(source, origin = performance.now()) {
     return { source, origin, id: randomUUID(), frames: 0, maxLate: 0,
+      timing: { parts: 0, max_gap_ms: 0, max_synth_late_ms: 0, max_frame_late_ms: 0 },
       diag: { samples: 0, min_internal_free: null, dropped: null, underruns: null } }
+  }
+  // すべて同じ起点からの経過秒。文ごとに呼ばれても最初の時刻を保つ。
+  function mark(item, key) {
+    item.timing[key] ??= seconds(performance.now() - item.origin)
   }
   function start(item) {
     if (active === item) return
@@ -127,7 +133,8 @@ export async function createMetrics(config, log) {
     item.last = performance.now()
     if (!item.frames) { item.first = item.last; item.ts = new Date().toISOString() }
     item.frames++
-    item.maxLate = Math.max(item.maxLate, late)
+    item.timing.max_frame_late_ms = Math.max(item.timing.max_frame_late_ms, late)
+    item.maxLate = Math.max(item.maxLate, late, item.timing.max_gap_ms)
   }
   function finish(interrupted = false) {
     const item = active
@@ -137,7 +144,8 @@ export async function createMetrics(config, log) {
     const first_frame_s = seconds(item.first - item.origin)
     const row = { id, ts, source, interrupted, ...config, frames, audio_s: frames * config.frame_ms / 1000,
       send_s: seconds(item.last - item.first), max_late_ms: item.maxLate, first_frame_s,
-      reply_s: ['reply', 'ack'].includes(source) ? first_frame_s : null, diag }
+      reply_s: ['reply', 'ack', 'measure_reply'].includes(source) ? first_frame_s : null,
+      ...item.timing, diag }
     record(row)
     saveSpeech(row)
   }
@@ -146,7 +154,8 @@ export async function createMetrics(config, log) {
     if (path === '/diag') return { diag: diagnostics.slice(-size) }
     return { speech: speech.slice(-size), latest_diag: diagnostics.at(-1) ?? null,
       ws_errors: { count: wsCount, last_at: wsErrors.at(-1)?.ts ?? null, recent: wsErrors.slice(-size) },
-      summary: { ...totals, mean_reply_s: totals.replies ? seconds(totals.reply_ms / totals.replies) : null } }
+      summary: { ...totals, mean_reply_s: totals.replies ? seconds(totals.reply_ms / totals.replies) : null,
+        mean_ack_s: totals.acks ? seconds(totals.ack_ms / totals.acks) : null } }
   }
-  return { begin, start, sent, finish, receive, read, wsError }
+  return { begin, mark, start, sent, finish, receive, read, wsError }
 }
