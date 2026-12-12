@@ -1,0 +1,120 @@
+diff --git a/main/application.cc b/main/application.cc
+index 78f7337..f710eb8 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -1,5 +1,8 @@
+ #include "application.h"
+ #include <hal/hal.h>
++#ifdef STACKCHAN_WS_DIAG
++#include <hal/board/stackchan_ws.h>
++#endif
+ #include "assets.h"
+ #include "assets/lang_config.h"
+ #include "audio_codec.h"
+@@ -177,6 +180,10 @@ void Application::Initialize() {
+ void Application::Run() {
+     // Set the priority of the main task to 10
+     vTaskPrioritySet(nullptr, 10);
++#ifdef STACKCHAN_WS_DIAG
++    constexpr int64_t kDiagPeriodUs = 30'000'000;
++    int64_t next_diag = esp_timer_get_time() + kDiagPeriodUs;
++#endif
+ 
+     const EventBits_t ALL_EVENTS =
+         MAIN_EVENT_SCHEDULE | MAIN_EVENT_SEND_AUDIO | MAIN_EVENT_WAKE_WORD_DETECTED |
+@@ -290,12 +297,25 @@ void Application::Run() {
+             auto display = Board::GetInstance().GetDisplay();
+             display->UpdateStatusBar();
+ 
++#ifdef STACKCHAN_WS_DIAG
++            // clock_ticks_ resets on every state change. Keep an independent deadline.
++            const int64_t now = esp_timer_get_time();
++            if (now >= next_diag) {
++                next_diag += ((now - next_diag) / kDiagPeriodUs + 1) * kDiagPeriodUs;
++                const auto state = GetDeviceState();
++                // Activation creates protocol_ on a different task. Only touch it after activation.
++                const bool ready = state == kDeviceStateIdle || state == kDeviceStateListening ||
++                                   state == kDeviceStateSpeaking || state == kDeviceStateNotifying;
++                stackchan_ws::Report(ready ? protocol_.get() : nullptr);
++            }
++#else
+             // Print debug info every 10 seconds
+             if (clock_ticks_ % 10 == 0) {
+                 SystemInfo::PrintHeapStats();
+                 // SystemInfo::PrintTaskList();
+                 // SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(1000));
+             }
++#endif
+         }
+     }
+ }
+diff --git a/main/protocols/protocol.h b/main/protocols/protocol.h
+index cfa0dd2..49c2b98 100644
+--- a/main/protocols/protocol.h
++++ b/main/protocols/protocol.h
+@@ -66,6 +66,8 @@ public:
+     virtual void SendStopListening();
+     virtual void SendAbortSpeaking(AbortReason reason);
+     virtual void SendMcpMessage(const std::string& message);
++    // Opt-in only. Never send local telemetry over the MQTT control channel.
++    virtual void SendDiagnostics(const char*, size_t) {}
+ 
+ protected:
+     std::function<void(const cJSON* root)> on_incoming_json_;
+diff --git a/main/protocols/websocket_protocol.cc b/main/protocols/websocket_protocol.cc
+index e0e3df9..c7f3335 100644
+--- a/main/protocols/websocket_protocol.cc
++++ b/main/protocols/websocket_protocol.cc
+@@ -1,4 +1,7 @@
+ #include "websocket_protocol.h"
++#ifdef STACKCHAN_WS_DIAG
++#include <hal/board/stackchan_ws.h>
++#endif
+ #include "application.h"
+ #include "board.h"
+ #include "settings.h"
+@@ -59,7 +62,7 @@ bool WebsocketProtocol::SendText(const std::string& text) {
+     }
+ 
+     if (!websocket_->Send(text)) {
+-        ESP_LOGE(TAG, "Failed to send text: %s", text.c_str());
++        ESP_LOGE(TAG, "Failed to send text (%u bytes)", unsigned(text.size()));
+         SetError(Lang::Strings::SERVER_ERROR);
+         return false;
+     }
+@@ -67,6 +70,13 @@ bool WebsocketProtocol::SendText(const std::string& text) {
+     return true;
+ }
+ 
++void WebsocketProtocol::SendDiagnostics(const char* json, size_t size) {
++    if (IsAudioChannelOpened()) {
++        // FrameTcp handles transport failure. Do not raise a second UI error for telemetry.
++        websocket_->Send(json, size, false);
++    }
++}
++
+ bool WebsocketProtocol::IsAudioChannelOpened() const {
+     return websocket_ != nullptr && websocket_->IsConnected() && !error_occurred_ && !IsTimeout();
+ }
+@@ -189,6 +199,9 @@ bool WebsocketProtocol::OpenAudioChannel() {
+         return false;
+     }
+ 
++#ifdef STACKCHAN_WS_DIAG
++    stackchan_ws::OnServerHello();
++#endif
+     if (on_audio_channel_opened_ != nullptr) {
+         on_audio_channel_opened_();
+     }
+diff --git a/main/protocols/websocket_protocol.h b/main/protocols/websocket_protocol.h
+index 48bbc00..bf3545f 100644
+--- a/main/protocols/websocket_protocol.h
++++ b/main/protocols/websocket_protocol.h
+@@ -20,6 +20,7 @@ public:
+     bool OpenAudioChannel() override;
+     void CloseAudioChannel(bool send_goodbye = true) override;
+     bool IsAudioChannelOpened() const override;
++    void SendDiagnostics(const char* json, size_t size) override;
+ 
+ private:
+     EventGroupHandle_t event_group_handle_;

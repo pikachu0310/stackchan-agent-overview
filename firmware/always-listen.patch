@@ -1,21 +1,12 @@
---- a/main/application.h
-+++ b/main/application.h
-@@ -152,6 +152,9 @@
-     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
-     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
-     int clock_ticks_ = 0;
-+    // stackchan-agent: 待機が続いたら自分で通話を開く（ずっと聞いている）。失敗が続くと間を延ばす
-+    int idle_seconds_ = 0;
-+    int auto_listen_delay_ = 5;
-     TaskHandle_t activation_task_handle_ = nullptr;
- 
- 
+diff --git a/main/application.cc b/main/application.cc
+index 50096d8..78f7337 100644
 --- a/main/application.cc
 +++ b/main/application.cc
-@@ -275,6 +275,18 @@
+@@ -274,6 +274,19 @@ void Application::Run() {
+ 
          if (bits & MAIN_EVENT_CLOCK_TICK) {
              clock_ticks_++;
- 
++
 +            // stackchan-agent: 待機（Idle）が続いたら自分で通話を開き、ずっと聞いている状態に戻す。
 +            // 会話の始まりはサーバーが「スタックちゃん」と呼ばれたかで決める。つながらなければ 5 秒→最大 300 秒の間をあけて試す
 +            if (GetDeviceState() == kDeviceStateIdle && protocol_) {
@@ -31,7 +22,7 @@
              auto display = Board::GetInstance().GetDisplay();
              display->UpdateStatusBar();
  
-@@ -565,6 +577,7 @@
+@@ -564,6 +577,7 @@ void Application::InitializeProtocol() {
  
      protocol_->OnAudioChannelOpened([this, codec, &board]() {
          board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
@@ -39,3 +30,30 @@
          if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
              ESP_LOGW(TAG,
                       "Server sample rate %d does not match device output sample rate %d, "
+@@ -1031,8 +1045,10 @@ void Application::HandleStateChangedEvent() {
+ 
+             if (listening_mode_ != kListeningModeRealtime) {
+                 audio_service_.EnableVoiceProcessing(false);
+-                // Only AFE wake word can be detected in speaking mode
+-                audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
++                // stackchan-agent: 話している間は本体の名前の聞き取り（AEC つきの AFE）を止める。
++                // 動かしたままだと CPU0 を使い切り、声の展開が間に合わずに途切れていた（12/8 診断: IDLE0 0%、音の取りこぼし多数）。
++                // 名前で起こすのは PC 側（Whisper）なので、なくなるのは「話している途中に本体の名前で割り込む」ことだけ
++                audio_service_.EnableWakeWordDetection(false);
+             }
+             audio_service_.ResetDecoder();
+             break;
+diff --git a/main/application.h b/main/application.h
+index 68f01d1..fbded81 100644
+--- a/main/application.h
++++ b/main/application.h
+@@ -152,6 +152,9 @@ private:
+     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
+     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+     int clock_ticks_ = 0;
++    // stackchan-agent: 待機が続いたら自分で通話を開く（ずっと聞いている）。失敗が続くと間を延ばす
++    int idle_seconds_ = 0;
++    int auto_listen_delay_ = 5;
+     TaskHandle_t activation_task_handle_ = nullptr;
+ 
+ 

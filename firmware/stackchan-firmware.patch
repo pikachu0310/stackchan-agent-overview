@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index b2fd439..acefb10 100644
+index b2fd439..2b41531 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -7,7 +7,7 @@ if(CMAKE_GENERATOR MATCHES "^Ninja")
@@ -7,7 +7,7 @@ index b2fd439..acefb10 100644
  endif()
  
 -set(PROJECT_VER "1.6.2")
-+set(PROJECT_VER "1.6.6")
++set(PROJECT_VER "1.6.7")
  add_definitions(-DFIRMWARE_VERSION=\"${PROJECT_VER}\")
  
  # Add this line to disable the specific warning

@@ -1,0 +1,173 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2b41531..3b73fc2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -7,7 +7,7 @@ if(CMAKE_GENERATOR MATCHES "^Ninja")
+     set(CMAKE_NINJA_FORCE_RESPONSE_FILE TRUE CACHE INTERNAL "Use Ninja response files")
+ endif()
+ 
+-set(PROJECT_VER "1.6.7")
++set(PROJECT_VER "1.6.8")
+ add_definitions(-DFIRMWARE_VERSION=\"${PROJECT_VER}\")
+ 
+ # Add this line to disable the specific warning
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index d118f7e..997c327 100644
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -334,6 +334,12 @@ idf_component_register(SRCS ${SOURCES}
+                         smooth_ui_toolkit
+                     )
+ 
++# EspTcp is private to the pinned 78/esp-ml307 component. Only the board adapter needs it.
++idf_component_get_property(ML307_DIR 78__esp-ml307 COMPONENT_DIR)
++set_property(SOURCE hal/board/stackchan_ws.cc APPEND PROPERTY COMPILE_OPTIONS "-I${ML307_DIR}/src/esp")
++set_property(SOURCE "${XIAOZHI_MAIN_DIR}/application.cc" "${XIAOZHI_MAIN_DIR}/protocols/websocket_protocol.cc"
++             APPEND PROPERTY COMPILE_DEFINITIONS STACKCHAN_WS_DIAG=1)
++
+ target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_23)
+ target_compile_options(${COMPONENT_LIB} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++23>)
+ 
+diff --git a/main/hal/board/stackchan.cc b/main/hal/board/stackchan.cc
+index e4ab07a..6ba4820 100644
+--- a/main/hal/board/stackchan.cc
++++ b/main/hal/board/stackchan.cc
+@@ -1,4 +1,5 @@
+ #include "wifi_board.h"
++#include "stackchan_ws.h"
+ #include "cores3_audio_codec.h"
+ #include "display/lcd_display.h"
+ #include "stackchan_display.h"
+@@ -698,6 +699,11 @@ public:
+         GetHAL().requestAppSetup();
+     }
+ 
++    NetworkInterface* GetNetwork() override
++    {
++        return stackchan_ws::Network();
++    }
++
+     virtual AudioCodec* GetAudioCodec() override
+     {
+         static CoreS3AudioCodec audio_codec(i2c_bus_, AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+diff --git a/main/hal/board/stackchan_ws.cc b/main/hal/board/stackchan_ws.cc
+new file mode 100644
+index 0000000..202cd6a
+--- /dev/null
++++ b/main/hal/board/stackchan_ws.cc
+@@ -0,0 +1,99 @@
++#include "stackchan_ws.h"
++
++#include <atomic>
++#include <cstdio>
++#include <esp_heap_caps.h>
++#include <esp_log.h>
++#include <esp_network.h>
++#include <esp_tcp.h>
++#include <esp_wifi.h>
++#include "protocol.h"
++
++namespace stackchan_ws {
++namespace {
++std::atomic<unsigned> send_failures{0};
++unsigned sessions = 0;  // OpenAudioChannel and Report run on the application task.
++
++// The WebSocket already locks the entire TCP write, including Pong. A short
++// write is terminal: another frame cannot repair the missing payload bytes.
++class FrameTcp final : public EspTcp {
++public:
++    int Send(const std::string& data) override
++    {
++        if (!connected_) {
++            return -1;
++        }
++        const int sent = EspTcp::Send(data);
++        if (sent >= 0 && static_cast<size_t>(sent) == data.size()) {
++            return sent;
++        }
++
++        // Mark unusable before releasing send_mutex_. Disconnect() would join
++        // tcp_receive, which may itself be sending a Pong or waiting for this lock.
++        const bool notify = connected_.exchange(false);
++        send_failures.fetch_add(1, std::memory_order_relaxed);
++        ESP_LOGW("ws_tx", "abandoning stream, result=%d expected=%u", sent, unsigned(data.size()));
++        if (notify && disconnect_callback_) {
++            disconnect_callback_();
++        }
++        return -1;
++    }
++};
++
++// Restrict the transport override to ws://. HTTP, OTA and TLS keep their factories.
++class WsNetwork final : public EspNetwork {
++public:
++    std::unique_ptr<Tcp> CreateTcp(int) override
++    {
++        return std::make_unique<FrameTcp>();
++    }
++};
++
++class BoardNetwork final : public EspNetwork {
++public:
++    std::unique_ptr<WebSocket> CreateWebSocket(int id) override
++    {
++        static WsNetwork ws;
++        return ws.CreateWebSocket(id);
++    }
++};
++}  // namespace
++
++NetworkInterface* Network()
++{
++    static BoardNetwork network;
++    return &network;
++}
++
++void OnServerHello()
++{
++    ++sessions;
++}
++
++void Report(Protocol* protocol)
++{
++    multi_heap_info_t internal{};
++    heap_caps_get_info(&internal, MALLOC_CAP_INTERNAL);
++    int dbm = 0;
++    char rssi[16] = "null";
++    if (esp_wifi_sta_get_rssi(&dbm) == ESP_OK) {
++        snprintf(rssi, sizeof(rssi), "%d", dbm);
++    }
++
++    char line[256];
++    const int len = snprintf(line, sizeof(line),
++                             "{\"type\":\"diag\",\"internal_free\":%u,\"internal_min\":%u,"
++                             "\"internal_largest\":%u,\"psram_free\":%u,\"ws_reconnects\":%u,"
++                             "\"ws_send_failures\":%u,\"rssi\":%s}",
++                             unsigned(internal.total_free_bytes), unsigned(internal.minimum_free_bytes),
++                             unsigned(internal.largest_free_block), unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
++                             sessions ? sessions - 1 : 0, send_failures.load(std::memory_order_relaxed), rssi);
++    if (len <= 0 || size_t(len) >= sizeof(line)) {
++        return;
++    }
++    ESP_LOGI("diag", "%s", line);
++    if (protocol) {
++        protocol->SendDiagnostics(line, len);
++    }
++}
++}  // namespace stackchan_ws
+diff --git a/main/hal/board/stackchan_ws.h b/main/hal/board/stackchan_ws.h
+new file mode 100644
+index 0000000..1440dfa
+--- /dev/null
++++ b/main/hal/board/stackchan_ws.h
+@@ -0,0 +1,10 @@
++#pragma once
++
++class NetworkInterface;
++class Protocol;
++
++namespace stackchan_ws {
++NetworkInterface* Network();
++void OnServerHello();
++void Report(Protocol* protocol);
++}  // namespace stackchan_ws
