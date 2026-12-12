@@ -1,0 +1,107 @@
+diff --git a/main/display/lvgl_display/jpg/image_to_jpeg.cpp b/main/display/lvgl_display/jpg/image_to_jpeg.cpp
+index 5df12a2..cf166ea 100644
+--- a/main/display/lvgl_display/jpg/image_to_jpeg.cpp
++++ b/main/display/lvgl_display/jpg/image_to_jpeg.cpp
+@@ -17,13 +17,11 @@
+ #define TAG "image_to_jpeg"
+ 
+ static void* malloc_psram(size_t size) {
+-    void* p = malloc(size);
+-    if (p)
+-        return p;
+-#if (CONFIG_SPIRAM_SUPPORT && (CONFIG_SPIRAM_USE_CAPS_ALLOC || CONFIG_SPIRAM_USE_MALLOC))
++#if CONFIG_SPIRAM && !CONFIG_SPIRAM_IGNORE_NOTFOUND
++    // A QVGA encode needs 180736 bytes. Never consume the TCP heap for this buffer.
+     return heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+ #else
+-    return NULL;
++    return malloc(size);
+ #endif
+ }
+ 
+diff --git a/main/mcp_server.cc b/main/mcp_server.cc
+index 171f24b..6dad818 100644
+--- a/main/mcp_server.cc
++++ b/main/mcp_server.cc
+@@ -92,6 +92,8 @@ void McpServer::AddCommonTools() {
+     auto camera = board.GetCamera();
+     if (camera) {
+         AddTool("self.camera.take_photo",
++                photo_handler_ ? "Take a photo with shutter and preview. Returns a JPEG image. "
++                                 "The caller interprets it using the supplied question." :
+                 "Always remember you have a camera. If the user asks you to see something, use "
+                 "this tool to take a photo and then explain it.\n"
+                 "Args:\n"
+@@ -99,10 +101,13 @@ void McpServer::AddCommonTools() {
+                 "Return:\n"
+                 "  A JSON object that provides the photo information.",
+                 PropertyList({Property("question", kPropertyTypeString)}),
+-                [camera](const PropertyList& properties) -> ToolResult {
++                [this, camera](const PropertyList& properties) -> ToolResult {
+                     // Lower the priority to do the camera capture
+                     TaskPriorityReset priority_reset(1);
+ 
++                    if (photo_handler_) {
++                        return photo_handler_();
++                    }
+                     if (!camera->Capture()) {
+                         return std::unexpected("Failed to capture photo");
+                     }
+@@ -362,7 +367,7 @@ void McpServer::ParseMessage(const std::string& message, ResponseSender response
+ 
+ void McpServer::ParseCapabilities(const cJSON* capabilities) {
+     auto vision = cJSON_GetObjectItem(capabilities, "vision");
+-    if (cJSON_IsObject(vision)) {
++    if (!photo_handler_ && cJSON_IsObject(vision)) {
+         auto url = cJSON_GetObjectItem(vision, "url");
+         auto token = cJSON_GetObjectItem(vision, "token");
+         if (cJSON_IsString(url)) {
+diff --git a/main/mcp_server.h b/main/mcp_server.h
+index eca6a60..f198a56 100644
+--- a/main/mcp_server.h
++++ b/main/mcp_server.h
+@@ -6,6 +6,7 @@
+ #include <memory>
+ #include <optional>
+ #include <string>
++#include <string_view>
+ #include <type_traits>
+ #include <variant>
+ #include <vector>
+@@ -21,7 +22,7 @@ private:
+     std::string encoded_data_;
+     std::string mime_type_;
+ 
+-    static std::string Base64Encode(const std::string& data) {
++    static std::string Base64Encode(std::string_view data) {
+         size_t dlen = 0, olen = 0;
+         mbedtls_base64_encode((unsigned char*)nullptr, 0, &dlen, (const unsigned char*)data.data(),
+                               data.size());
+@@ -32,7 +33,7 @@ private:
+     }
+ 
+ public:
+-    ImageContent(const std::string& mime_type, const std::string& data) {
++    ImageContent(const std::string& mime_type, std::string_view data) {
+         mime_type_ = mime_type;
+         // base64 encode data
+         encoded_data_ = Base64Encode(data);
+@@ -428,6 +429,10 @@ public:
+         return instance;
+     }
+ 
++    // Boards may return an MCP image directly instead of using a vision HTTP endpoint.
++    using PhotoHandler = ToolResult (*)();
++    void SetPhotoHandler(PhotoHandler handler) { photo_handler_ = handler; }
++
+     void AddCommonTools();
+     void AddUserOnlyTools();
+     void AddTool(std::unique_ptr<McpTool> tool);
+@@ -455,6 +460,7 @@ private:
+     void DoToolCall(int id, const std::string& tool_name, const cJSON* tool_arguments,
+                     ResponseSender response_sender);
+ 
++    PhotoHandler photo_handler_ = nullptr;
+     std::vector<std::unique_ptr<McpTool>> tools_;
+ };
+ 

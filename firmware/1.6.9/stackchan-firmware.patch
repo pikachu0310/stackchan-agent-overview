@@ -1,0 +1,99 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3b73fc2..3982a6e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -7,7 +7,7 @@ if(CMAKE_GENERATOR MATCHES "^Ninja")
+     set(CMAKE_NINJA_FORCE_RESPONSE_FILE TRUE CACHE INTERNAL "Use Ninja response files")
+ endif()
+ 
+-set(PROJECT_VER "1.6.8")
++set(PROJECT_VER "1.6.9")
+ add_definitions(-DFIRMWARE_VERSION=\"${PROJECT_VER}\")
+ 
+ # Add this line to disable the specific warning
+diff --git a/main/hal/hal_mcp.cpp b/main/hal/hal_mcp.cpp
+index 57737f6..18b6299 100644
+--- a/main/hal/hal_mcp.cpp
++++ b/main/hal/hal_mcp.cpp
+@@ -19,6 +19,39 @@ using namespace stackchan;
+ 
+ static const std::string_view _tag = "HAL-MCP";
+ 
++// Keep the same frame locked through JPEG conversion, including any quality retry.
++static ToolResult capture_photo(bool with_shutter)
++{
++    auto camera = hal_bridge::board_get_camera();
++    if (!camera) return std::unexpected("no camera");
++    auto frame_lock = camera->TryLockFrame();
++    if (!frame_lock.owns_lock()) return std::unexpected("busy");
++    if (!(with_shutter ? camera->Capture() : camera->GlanceCapture())) {
++        return std::unexpected("capture failed");
++    }
++
++    const uint16_t w = camera->GetFrameWidth() ? camera->GetFrameWidth() : 320;
++    const uint16_t h = camera->GetFrameHeight() ? camera->GetFrameHeight() : 240;
++    // esp-ml307 sends one frame of at most 65535 B. Leave 4095 B for the MCP envelope.
++    constexpr size_t max_jpeg = 45 * 1024;  // 61440 B as base64
++    for (int quality : {80, 60, 40}) {
++        uint8_t* data = nullptr;
++        size_t len = 0;
++        const bool ok = image_to_jpeg(const_cast<uint8_t*>(camera->GetFrameData()), camera->GetFrameSize(),
++                                      w, h, static_cast<v4l2_pix_fmt_t>(camera->GetFrameFormat()),
++                                      quality, &data, &len);
++        std::unique_ptr<uint8_t, decltype(&heap_caps_free)> jpeg(data, heap_caps_free);
++        if (!ok || !jpeg || !len) return std::unexpected("encode failed");
++        if (len > max_jpeg) continue;
++
++        mclog::tagInfo(_tag, "{}: {}x{} jpeg {} bytes q{}", with_shutter ? "take_photo" : "glance",
++                       w, h, len, quality);
++        // ImageContent consumes this view synchronously. McpTool owns the returned image.
++        return new ImageContent("image/jpeg", std::string_view(reinterpret_cast<const char*>(jpeg.get()), len));
++    }
++    return std::unexpected("JPEG too large for WebSocket");
++}
++
+ void Hal::xiaozhi_mcp_init()
+ {
+     mclog::tagInfo(_tag, "init");
+@@ -152,32 +185,20 @@ void Hal::xiaozhi_mcp_init()
+                            return true;
+                        });
+ 
+-    // stackchan-agent: 首を本人の方へ向けるための写真。take_photo と違い、シャッター音も画面のプレビューも出さない。
+-    // 写真は JPEG にして、この返事に入れて今の WebSocket で返す。take_photo のように写真ごとに新しい HTTP の通信を開くと、
+-    // 内部 RAM が足りなくなって送信が止まり、WebSocket が壊れて切れることがあったため
++    // Both tools return a JPEG over the existing MCP connection. Only take_photo
++    // plays the shutter sound and shows a preview.
++    mcp_server.SetPhotoHandler([]() { return capture_photo(true); });
+     mclog::tagInfo(_tag, "add camera.glance tool");
+     mcp_server.AddTool("self.camera.glance",
+                        "Silently capture one frame (no shutter sound, no preview) and return it as a JPEG image. "
+                        "Used by the server to keep facing the user.",
+                        PropertyList({Property("question", kPropertyTypeString, std::string(""))}),
+-                       [](const PropertyList& properties) -> ReturnValue {
+-                           auto camera = hal_bridge::board_get_camera();
+-                           if (!camera) return std::string("{\"success\":false,\"message\":\"no camera\"}");
+-                           auto frame_lock = camera->TryLockFrame();
+-                           if (!frame_lock.owns_lock()) return std::string("{\"success\":false,\"message\":\"busy\"}");
+-                           if (!camera->GlanceCapture()) return std::string("{\"success\":false,\"message\":\"capture failed\"}");
+-                           uint16_t w = camera->GetFrameWidth() ? camera->GetFrameWidth() : 320;
+-                           uint16_t h = camera->GetFrameHeight() ? camera->GetFrameHeight() : 240;
+-                           uint8_t* jpeg = nullptr;
+-                           size_t jpeg_len = 0;
+-                           if (!image_to_jpeg(const_cast<uint8_t*>(camera->GetFrameData()), camera->GetFrameSize(), w, h,
+-                                              static_cast<v4l2_pix_fmt_t>(camera->GetFrameFormat()), 80, &jpeg, &jpeg_len) ||
+-                               jpeg == nullptr) {
+-                               return std::string("{\"success\":false,\"message\":\"encode failed\"}");
++                       [](const PropertyList&) -> ToolResult {
++                           auto result = capture_photo(false);
++                           if (!result) {
++                               // Preserve glance's text response on failure.
++                               return std::string("{\"success\":false,\"message\":\"") + result.error() + "\"}";
+                            }
+-                           auto image = new ImageContent("image/jpeg", std::string(reinterpret_cast<char*>(jpeg), jpeg_len));
+-                           heap_caps_free(jpeg);
+-                           mclog::tagInfo(_tag, "glance: {}x{} jpeg {} bytes", w, h, jpeg_len);
+-                           return image;
++                           return result;
+                        });
+ }

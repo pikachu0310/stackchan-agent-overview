@@ -18,7 +18,7 @@ $py    = 'C:\Espressif\tools\python\v6.1\venv\Scripts\python.exe'
 | `$hold\stackchan-1.6.8.bin` | 3,783,440 | `a3534c4c982b8a5616d6fd9be34df5341d70fdebac2472937810d8dd67ff2764` |
 
 - **1.6.7** は公式 StackChan 28b9f0c と xiaozhi-esp32 v2.5.2（49b4380、公式の `patches/xiaozhi-esp32.patch` 適用後）が土台。家の 1.6.6 に対して、実家の引き継ぎ第 2・3 節にある非リアルタイム Speaking 時の `EnableWakeWordDetection(false)` とコメント 3 行、版番号だけを変更した。発話中の本体ウェイクワードによる割り込みは止まる。実家の診断用ログは含めない。12/12 10:31:45 の OTA 問い合わせも 1.6.7。実家のビルド成果物や実機内のバイナリとは未照合。
-- 作業場と `$agent\firmware` 直下の 2 本の patch は **1.6.7**。旧 always-listen.patch の空行のずれも解消した。元のソースへの適用結果と作業場の一致、逆適用の可否を確認した。
+- 1.6.8 ビルド直後の作業場と `$agent\firmware` 直下の 2 本の patch は **1.6.7**。旧 always-listen.patch の空行のずれも解消した。元のソースへの適用結果と作業場の一致、逆適用の可否を確認した。
 - **1.6.8** の変更は `$agent\firmware\1.6.8` の **追加差分** 2 本に分けた。1.6.7 の作業場から以下の順で適用する。対象の SDK 部品は変更しない。
 
 ```powershell
@@ -64,7 +64,7 @@ $env:REQUESTS_CA_BUNDLE = $env:SSL_CERT_FILE
 
 - 12/12 11:16 時点で家の PC の全ログを集計。`data/server.err.log` は 0 件、`data/stackchan.log` は 7 件（RSV1 が 3、RSV2・RSV3 が 3、opcode 3 が 1、opcode 6 は 0）。12/7 に 6 件、12/12 は 1.6.7 で 10:39:06 に 1 件。10:39:11 に再接続した。実家で報告された 15 件とは別集計。
 - 1.6.7 の COM3 を DTR・RTS とも False で受動観測し、終了時に閉じた。観測した切断 2 回はいずれもサーバー起動ログの前後で、同時刻の送信失敗・不正フレームは 0 件。最後に読めた内部 RAM は空き 15,715 B、起動後最小 2,704 B。
-- **未確認**は実機での 1.6.8 の起動、30 秒周期、長時間の再発率、USB 復旧。次の実機確認では、サーバーのフレームエラー時刻と直前直後の `ws_send_failures`、`ws_reconnects`、USB の `EspTcp` と `ws_tx` を照合する。送信失敗が増えずに再発した場合、今回の経路だけでは説明できない。
+- 11:16 時点では 1.6.8 の起動と 30 秒周期も未確認だった（11:20 の結果は末尾の 1.6.9 節）。長時間の再発率、USB 復旧は未確認。次の実機確認では、サーバーのフレームエラー時刻と直前直後の `ws_send_failures`、`ws_reconnects`、USB の `EspTcp` と `ws_tx` を照合する。送信失敗が増えずに再発した場合、今回の経路だけでは説明できない。
 
 ## USB で 1.6.7 に戻す
 
@@ -91,3 +91,23 @@ if ($LASTEXITCODE -ne 0) { throw '書き込みに失敗しました' }
 ```
 
 書き込みの検証成功後、再起動時にサーバーの OTA 問い合わせが 1.6.7 になり、発話後にマイク入力が戻ることを確認する。フラッシュ全体の消去は不要。
+
+## 1.6.9
+
+**通常の写真も既存の WebSocket で返す。** 1.6.8 の送信対策と診断は維持した。引き継ぎによると、実機は 12/12 11:20 に 1.6.8 に更新済み。起動・接続・30 秒ごとの診断を確認済み（`ws_send_failures` 0、`internal_min` 9,328 B、RSSI −43 dBm）。
+
+**1.6.7 の原因**　[実機調査](../docs/MEASURE.md#写真の実機調査) では 2 回とも JPEG 生成に成功。2 回目は認証済み HTTP ヘッダー 319 B だけ届き、本文は 0 B。`Write` はエラーを返さず、サーバーは本文を待ち、本体は `GetStatusCode` で 15 秒後にタイムアウトした。内部 RAM の逼迫による TCP 送信停滞が有力。失敗した割り当てまでは特定できていない。
+
+- `mcp_server.cc` の `take_photo` は `Capture()` 後に `EspVideo::Explain` で平文 HTTP（TLS なし）を追加していた。接続前後の内部空きは 11,267 → 5,547 B と 11,911 → 5,371 B。接続後の最大連続領域は 3,328 B と 2,304 B。初回に起動後最小が 2,704 → 104 B まで落ちた。
+- 1.6.7 の ELF と `78__esp-ml307` のコードで確認した。`EspTcp::Connect` の受信タスクは内部に 4,096 ＋ 352 B。ほかに `HttpClient` 412 B、`EspTcp` 60 B、イベントグループ 40 B × 2 が必要。JPEG キュー 412 B（40 × 8 ＋ 92）は接続前から存在する。
+- 既定の 320 × 240 ではフレームとプレビューは各 153,600 B 相当で PSRAM。JPEG 出力枠 180,736 B は旧版も PSRAM 優先。`Explain` は JPEG を PSRAM に複製し、HTTP の `Write` でもチャンク用に全体をコピーしていた。
+
+**変更**　`main/hal/hal_mcp.cpp` で `glance` と JPEG 変換を共通化。通常撮影は `StackChanCamera::Capture()` のシャッター音とプレビューを残し、`glance` は無音・表示なし。出力を PSRAM に指定し、`vision.url` の有無にかかわらず HTTP を省いた。WebSocket の上限 65,535 B に合わせ、JPEG が 46,080 B（Base64 で 61,440 B）を超えた場合だけ同じ画像を品質 80 → 60 → 40 と再圧縮する。収まらなければエラーを返す。
+
+**サーバー変更は不要。** `question` は従来どおり必須。返事は `glance` と同じ `image/jpeg` で、`server.mjs` の `imageOf(r)` が `content[].image` 内の Base64 を読む。通常撮影時は無音を強制する `STACKCHAN_LOOK_WS=1` を外す。
+
+**成果物**　`C:\Users\pikac\github\stackchan-agent\data\firmware-hold\stackchan-1.6.9.bin`（3,783,872 B、SHA-256 `2514a9eac3ed61ed8967101b4340bb561ea65505ce535d7dc0b890682309cffb`）。作業場は 1.6.9。[本体側](1.6.9/stackchan-firmware.patch) と [xiaozhi 側](1.6.9/always-listen.patch) は 1.6.8 からの追加差分。適用結果の一致、逆適用、`scan_secrets.py` を確認した。
+
+**確認範囲**　ESP-IDF v6.1 でビルドし、版とイメージを検査。パーティション表と `sdkconfig.h` は 1.6.8 と一致。PC で撮影・圧縮を模擬し、MCP 応答を `takePhoto()` と `imageOf()` に通した。上限・再圧縮・無音撮影で元のバイト列と一致。再圧縮時も撮影 1 回、HTTP 0 回。
+
+**実機は未確認。** 自動配信先への配置、COM3 の使用、書き込みはしていない。1.6.9 を実機で試すかが判断待ち。確認項目は音、プレビュー、写真保存、撮影前後の `internal_min` と `ws_send_failures`、接続の維持。
