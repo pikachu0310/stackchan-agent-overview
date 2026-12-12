@@ -993,7 +993,8 @@ const server = http.createServer(async (req, res) => {
       const from = req.socket.remoteAddress
       if (!nearby(from) || !isLocal(from) && url.searchParams.get('k') !== PHONE_KEY) return json(res, 403, { error: 'forbidden' })
       if (url.pathname === '/phone') return json(res, 200, { result: sleeper.phone(url.searchParams.get('e')) }) // iPhone のショートカットから e=home|away|bed
-      if (url.pathname === '/sleep') return json(res, 200, { status: sleeper.status(), state: sleeper.state() }) // 調べるとき用
+      if (url.pathname === '/sleep') return json(res, 200, { status: sleeper.status(), state: sleeper.state(), // 調べるとき用
+        desk: { face: lastFaceAt, talk: lastTalkAt, bright: lastBright } }) // presence.py が「PC前か・部屋が暗いか」を見る（ミリ秒）
       if (url.pathname === '/sleep/view') {
         const ts = Object.values(networkInterfaces()).flat().find(a => a.family === 'IPv4' && /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(a.address))?.address
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
