@@ -1,0 +1,419 @@
+diff --git a/main/application.cc b/main/application.cc
+index f710eb8..eddd8b3 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -2,6 +2,7 @@
+ #include <hal/hal.h>
+ #ifdef STACKCHAN_WS_DIAG
+ #include <hal/board/stackchan_ws.h>
++#include <hal/board/stackchan_memory.h>
+ #endif
+ #include "assets.h"
+ #include "assets/lang_config.h"
+@@ -716,6 +717,9 @@ void Application::InitializeProtocol() {
+         } else if (strcmp(type->valuestring, "mcp") == 0) {
+             auto payload = cJSON_GetObjectItem(root, "payload");
+             if (cJSON_IsObject(payload)) {
++#ifdef STACKCHAN_WS_DIAG
++                stackchan_memory::ObserveRequest(payload);
++#endif
+                 McpServer::GetInstance().ParseMessage(payload);
+             }
+         } else if (strcmp(type->valuestring, "system") == 0) {
+diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
+index 7f7582b..83a2186 100644
+--- a/main/audio/audio_service.cc
++++ b/main/audio/audio_service.cc
+@@ -1,5 +1,11 @@
+ #include "audio_service.h"
+ #include <esp_log.h>
++#ifdef STACKCHAN_AUDIO_PSRAM
++#include <esp_heap_caps.h>
++#include <esp_memory_utils.h>
++#include <freertos/idf_additions.h>
++#include <hal/board/stackchan_memory.h>
++#endif
+ #include <cstring>
+ 
+ #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)                                        \
+@@ -160,14 +166,30 @@ void AudioService::Start() {
+         "audio_output", 2048, this, 4, &audio_output_task_handle_);
+ #endif
+ 
+-    /* Start the opus codec task */
++    // The codec only processes memory buffers and posts events. The I2S
++    // tasks retain internal stacks. Stop() also runs before an OTA write.
++    constexpr uint32_t opus_stack = 2048 * 12;
++#if defined(STACKCHAN_AUDIO_PSRAM) && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM && CONFIG_SPIRAM_USE_MALLOC
++    stackchan_memory::RecordCodec(sizeof(PacketQueues), esp_ptr_external_ram(&Packets()),
++                                  encoder_outbuf_size_);
++    if (xTaskCreateWithCaps(
++            [](void* arg) {
++                static_cast<AudioService*>(arg)->OpusCodecTask();
++                vTaskDeleteWithCaps(nullptr);
++            },
++            "opus_codec", opus_stack, this, 2, &opus_codec_task_handle_,
++            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
++        return;
++    }
++    ESP_LOGW(TAG, "Opus stack unavailable in PSRAM, trying internal RAM");
++#endif
+     xTaskCreate(
+         [](void* arg) {
+             AudioService* audio_service = (AudioService*)arg;
+             audio_service->OpusCodecTask();
+             vTaskDelete(NULL);
+         },
+-        "opus_codec", 2048 * 12, this, 2, &opus_codec_task_handle_);
++        "opus_codec", opus_stack, this, 2, &opus_codec_task_handle_);
+ }
+ 
+ void AudioService::Stop() {
+@@ -181,9 +203,9 @@ void AudioService::Stop() {
+         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+         ++playback_generation_;
+         audio_encode_queue_.clear();
+-        audio_decode_queue_.clear();
++        Packets().decode.clear();
+         audio_playback_queue_.clear();
+-        audio_testing_queue_.clear();
++        Packets().testing.clear();
+         notify_drained = MarkPlaybackDrainedLocked();
+         audio_queue_cv_.notify_all();
+     }
+@@ -193,35 +215,39 @@ void AudioService::Stop() {
+ }
+ 
+ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples) {
++    std::vector<int16_t> capture;
++    return ReadAudioData(data, sample_rate, samples, capture);
++}
++
++bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples,
++                                 std::vector<int16_t>& capture) {
+     if (!codec_->input_enabled()) {
+         esp_timer_stop(audio_power_timer_);
+         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
+         codec_->EnableInput(true);
+     }
+ 
+-    if (codec_->input_sample_rate() != sample_rate) {
+-        data.resize(samples * codec_->input_sample_rate() / sample_rate * codec_->input_channels());
+-        if (!codec_->InputData(data)) {
+-            return false;
+-        }
+-        if (input_resampler_ != nullptr) {
+-            std::lock_guard<std::mutex> lock(input_resampler_mutex_);
+-            uint32_t in_sample_num = data.size() / codec_->input_channels();
+-            uint32_t output_samples = 0;
+-            esp_ae_rate_cvt_get_max_out_sample_num(input_resampler_, in_sample_num,
+-                                                   &output_samples);
+-            auto resampled = std::vector<int16_t>(output_samples * codec_->input_channels());
+-            uint32_t actual_output = output_samples;
+-            esp_ae_rate_cvt_process(input_resampler_, (esp_ae_sample_t)data.data(), in_sample_num,
+-                                    (esp_ae_sample_t)resampled.data(), &actual_output);
+-            resampled.resize(actual_output * codec_->input_channels());
+-            data = std::move(resampled);
+-        }
+-    } else {
+-        data.resize(samples * codec_->input_channels());
+-        if (!codec_->InputData(data)) {
+-            return false;
+-        }
++    const int rate = codec_->input_sample_rate();
++    const int channels = codec_->input_channels();
++    const bool convert = rate != sample_rate && input_resampler_ != nullptr;
++    auto& raw = convert ? capture : data;
++    // Reuse capacity but zero each block as before, including on a short codec read.
++    raw.clear();
++    raw.resize((rate == sample_rate ? samples : samples * rate / sample_rate) * channels);
++    if (!codec_->InputData(raw)) {
++        return false;
++    }
++    if (convert) {
++        std::lock_guard<std::mutex> lock(input_resampler_mutex_);
++        uint32_t in_sample_num = raw.size() / channels;
++        uint32_t output_samples = 0;
++        esp_ae_rate_cvt_get_max_out_sample_num(input_resampler_, in_sample_num, &output_samples);
++        data.clear();
++        data.resize(output_samples * channels);
++        uint32_t actual_output = output_samples;
++        esp_ae_rate_cvt_process(input_resampler_, (esp_ae_sample_t)raw.data(), in_sample_num,
++                                (esp_ae_sample_t)data.data(), &actual_output);
++        data.resize(actual_output * channels);
+     }
+ 
+     /* Update the last input time */
+@@ -240,6 +266,10 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
+ }
+ 
+ void AudioService::AudioInputTask() {
++    // Private to this task. AFE reads the block synchronously. A consumer that
++    // takes ownership also works: the next read can resize a moved-from vector.
++    std::vector<int16_t> capture;
++    std::vector<int16_t> feed;
+     constexpr EventBits_t kAudioInputActiveBits = AS_EVENT_AUDIO_TESTING_RUNNING |
+                                                   AS_EVENT_WAKE_WORD_RUNNING |
+                                                   AS_EVENT_AUDIO_PROCESSOR_RUNNING;
+@@ -283,7 +313,7 @@ void AudioService::AudioInputTask() {
+             bool testing_queue_full = false;
+             {
+                 std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+-                testing_queue_full = audio_testing_queue_.full();
++                testing_queue_full = Packets().testing.full();
+             }
+             if (testing_queue_full) {
+                 ESP_LOGW(TAG, "Audio testing queue is full, stopping audio testing");
+@@ -308,10 +338,9 @@ void AudioService::AudioInputTask() {
+ 
+         /* Feed the selected audio engine */
+         if (bits & (AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING)) {
+-            int samples = 160;  // 10ms
+-            std::vector<int16_t> data;
+-            if (ReadAudioData(data, 16000, samples)) {
+-                audio_engine_->Feed(std::move(data));
++            constexpr int samples = 160;  // 10ms
++            if (ReadAudioData(feed, 16000, samples, capture)) {
++                audio_engine_->Feed(std::move(feed));
+                 continue;
+             }
+         }
+@@ -383,7 +412,7 @@ void AudioService::OpusCodecTask() {
+         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+         audio_queue_cv_.wait(lock, [this]() {
+             return service_stopped_.load() || !audio_encode_queue_.empty() ||
+-                   (!audio_decode_queue_.empty() &&
++                   (!Packets().decode.empty() &&
+                     audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE);
+         });
+         if (service_stopped_.load()) {
+@@ -391,10 +420,10 @@ void AudioService::OpusCodecTask() {
+         }
+ 
+         /* Decode the audio from decode queue */
+-        if (!audio_decode_queue_.empty() &&
++        if (!Packets().decode.empty() &&
+             audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE) {
+-            auto packet = std::move(audio_decode_queue_.front());
+-            audio_decode_queue_.pop_front();
++            auto packet = std::move(Packets().decode.front());
++            Packets().decode.pop_front();
+             decode_in_flight_ = true;
+             const uint32_t generation = playback_generation_;
+             audio_queue_cv_.notify_all();
+@@ -494,10 +523,10 @@ void AudioService::OpusCodecTask() {
+                             std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
+                             /* Never let a full send queue stall encoding: stale realtime
+                              * audio is useless to the server, so drop the oldest packet. */
+-                            if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
+-                                audio_send_queue_.pop_front();
++                            if (Packets().send.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
++                                Packets().send.pop_front();
+                             }
+-                            audio_send_queue_.push_back(std::move(packet));
++                            Packets().send.push_back(std::move(packet));
+                         }
+                         if (callbacks_.on_send_queue_available) {
+                             callbacks_.on_send_queue_available();
+@@ -506,7 +535,7 @@ void AudioService::OpusCodecTask() {
+                         bool testing_queue_full = false;
+                         {
+                             std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
+-                            testing_queue_full = !audio_testing_queue_.push_back(std::move(packet));
++                            testing_queue_full = !Packets().testing.push_back(std::move(packet));
+                         }
+                         if (testing_queue_full && callbacks_.on_audio_testing_queue_full) {
+                             callbacks_.on_audio_testing_queue_full();
+@@ -609,11 +638,11 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
+ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait) {
+     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+     const uint32_t generation = playback_generation_;
+-    if (audio_decode_queue_.size() >= MAX_DECODE_PACKETS_IN_QUEUE) {
++    if (Packets().decode.size() >= MAX_DECODE_PACKETS_IN_QUEUE) {
+         if (wait) {
+             audio_queue_cv_.wait(lock, [this, generation]() {
+                 return service_stopped_.load() || generation != playback_generation_ ||
+-                       audio_decode_queue_.size() < MAX_DECODE_PACKETS_IN_QUEUE;
++                       Packets().decode.size() < MAX_DECODE_PACKETS_IN_QUEUE;
+             });
+         } else {
+             return false;
+@@ -623,18 +652,18 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
+         return false;
+     }
+     playback_drained_notified_ = false;
+-    audio_decode_queue_.push_back(std::move(packet));
++    Packets().decode.push_back(std::move(packet));
+     audio_queue_cv_.notify_all();
+     return true;
+ }
+ 
+ std::unique_ptr<AudioStreamPacket> AudioService::PopPacketFromSendQueue() {
+     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+-    if (audio_send_queue_.empty()) {
++    if (Packets().send.empty()) {
+         return nullptr;
+     }
+-    auto packet = std::move(audio_send_queue_.front());
+-    audio_send_queue_.pop_front();
++    auto packet = std::move(Packets().send.front());
++    Packets().send.pop_front();
+     audio_queue_cv_.notify_all();
+     return packet;
+ }
+@@ -737,11 +766,11 @@ void AudioService::EnableAudioTesting(bool enable) {
+         xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING);
+     } else {
+         xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING);
+-        /* Copy audio_testing_queue_ to audio_decode_queue_ */
++        /* Hand the recorded packets to the decoder. */
+         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+-        audio_decode_queue_.clear();
+-        audio_decode_queue_.swap(audio_testing_queue_);
+-        if (!audio_decode_queue_.empty()) {
++        Packets().decode.clear();
++        Packets().decode.swap(Packets().testing);
++        if (!Packets().decode.empty()) {
+             playback_drained_notified_ = false;
+         }
+         audio_queue_cv_.notify_all();
+@@ -787,7 +816,7 @@ void AudioService::PlaySound(const std::string_view& ogg) {
+ 
+ bool AudioService::IsIdle() {
+     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+-    return audio_encode_queue_.empty() && IsPlaybackDrainedLocked() && audio_testing_queue_.empty();
++    return audio_encode_queue_.empty() && IsPlaybackDrainedLocked() && Packets().testing.empty();
+ }
+ 
+ bool AudioService::IsPlaybackIdle() {
+@@ -806,9 +835,9 @@ void AudioService::ResetDecoder() {
+         }
+         decoder_lock.unlock();
+         timestamp_queue_.clear();
+-        audio_decode_queue_.clear();
++        Packets().decode.clear();
+         audio_playback_queue_.clear();
+-        audio_testing_queue_.clear();
++        Packets().testing.clear();
+         notify_drained = MarkPlaybackDrainedLocked();
+         audio_queue_cv_.notify_all();
+     }
+@@ -818,7 +847,7 @@ void AudioService::ResetDecoder() {
+ }
+ 
+ bool AudioService::IsPlaybackDrainedLocked() const {
+-    return audio_decode_queue_.empty() && audio_playback_queue_.empty() && !decode_in_flight_ &&
++    return Packets().decode.empty() && audio_playback_queue_.empty() && !decode_in_flight_ &&
+            !output_in_flight_;
+ }
+ 
+diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
+index f8b510f..3fa363d 100644
+--- a/main/audio/audio_service.h
++++ b/main/audio/audio_service.h
+@@ -184,10 +184,22 @@ private:
+     // decode queue. Both queues must share this capacity so swap() is valid.
+     static constexpr size_t kAudioTestingPacketCapacity =
+         AUDIO_TESTING_MAX_DURATION_MS / OPUS_FRAME_DURATION_MS;
+-    FixedQueue<std::unique_ptr<AudioStreamPacket>, kAudioTestingPacketCapacity> audio_decode_queue_;
+-    FixedQueue<std::unique_ptr<AudioStreamPacket>, MAX_SEND_PACKETS_IN_QUEUE> audio_send_queue_;
+-    FixedQueue<std::unique_ptr<AudioStreamPacket>, kAudioTestingPacketCapacity>
+-        audio_testing_queue_;
++    struct PacketQueues {
++        FixedQueue<std::unique_ptr<AudioStreamPacket>, kAudioTestingPacketCapacity> decode;
++        FixedQueue<std::unique_ptr<AudioStreamPacket>, MAX_SEND_PACKETS_IN_QUEUE> send;
++        FixedQueue<std::unique_ptr<AudioStreamPacket>, kAudioTestingPacketCapacity> testing;
++    };
++#if CONFIG_SPIRAM_USE_MALLOC
++    // One long-lived allocation above the internal malloc threshold (3000 > 512 B
++    // on StackChan). No per-slot allocation or changes to queue capacity.
++    std::unique_ptr<PacketQueues> packet_store_ = std::make_unique<PacketQueues>();
++    PacketQueues& Packets() { return *packet_store_; }
++    const PacketQueues& Packets() const { return *packet_store_; }
++#else
++    PacketQueues packet_store_;
++    PacketQueues& Packets() { return packet_store_; }
++    const PacketQueues& Packets() const { return packet_store_; }
++#endif
+     FixedQueue<AudioTask, MAX_ENCODE_TASKS_IN_QUEUE> audio_encode_queue_;
+     FixedQueue<AudioTask, MAX_PLAYBACK_TASKS_IN_QUEUE> audio_playback_queue_;
+     bool decode_in_flight_ = false;
+@@ -211,6 +223,8 @@ private:
+     std::chrono::steady_clock::time_point last_input_time_;
+     std::chrono::steady_clock::time_point last_output_time_;
+ 
++    bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples,
++                       std::vector<int16_t>& capture);
+     void AudioInputTask();
+     void AudioOutputTask();
+     void OpusCodecTask();
+diff --git a/main/audio/engines/afe_audio_engine.cc b/main/audio/engines/afe_audio_engine.cc
+index 3823d10..7067f6f 100644
+--- a/main/audio/engines/afe_audio_engine.cc
++++ b/main/audio/engines/afe_audio_engine.cc
+@@ -1,5 +1,6 @@
+ #include "afe_audio_engine.h"
+ 
++#include <algorithm>
+ #include <cassert>
+ #include <cstring>
+ #include <sstream>
+@@ -10,6 +11,9 @@
+ #include <esp_timer.h>
+ #include <esp_vadn_models.h>
+ 
++#ifdef STACKCHAN_AUDIO_PSRAM
++#include <hal/board/stackchan_memory.h>
++#endif
+ #include "audio_service.h"
+ #include "wake_words/custom_wake_word.h"
+ 
+@@ -184,7 +188,20 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
+              heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+     afe_iface_ = esp_afe_handle_from_config(afe_config);
+     if (afe_iface_ != nullptr) {
++#ifdef STACKCHAN_AUDIO_PSRAM
++        const int internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++        const int external = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
++#endif
+         afe_data_ = afe_iface_->create_from_config(afe_config);
++#ifdef STACKCHAN_AUDIO_PSRAM
++        if (afe_data_ != nullptr) {
++            stackchan_memory::RecordAfe(
++                internal - int(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
++                external - int(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
++                afe_iface_->get_feed_chunksize(afe_data_) * codec_->input_channels() * sizeof(int16_t),
++                afe_iface_->get_fetch_chunksize(afe_data_) * sizeof(int16_t));
++        }
++#endif
+     }
+     afe_config_free(afe_config);
+ 
+@@ -487,17 +504,18 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
+         return;
+     }
+ 
+-    size_t samples = result->data_size / sizeof(int16_t);
+-    output_buffer_.insert(output_buffer_.end(), result->data, result->data + samples);
+-    while (output_buffer_.size() >= static_cast<size_t>(frame_samples_)) {
+-        if (output_buffer_.size() == static_cast<size_t>(frame_samples_)) {
++    // Fill one Opus frame at a time. A fetch crossing a frame boundary used
++    // to grow the buffer, copy the whole frame and shift the remainder.
++    const size_t frame = frame_samples_;
++    const size_t samples = result->data_size / sizeof(int16_t);
++    for (size_t pos = 0; pos < samples;) {
++        const size_t count = std::min(frame - output_buffer_.size(), samples - pos);
++        output_buffer_.insert(output_buffer_.end(), result->data + pos, result->data + pos + count);
++        pos += count;
++        if (output_buffer_.size() == frame) {
+             output_callback_(std::move(output_buffer_));
+             output_buffer_.clear();
+-            output_buffer_.reserve(frame_samples_);
+-        } else {
+-            output_callback_(std::vector<int16_t>(output_buffer_.begin(),
+-                                                  output_buffer_.begin() + frame_samples_));
+-            output_buffer_.erase(output_buffer_.begin(), output_buffer_.begin() + frame_samples_);
++            output_buffer_.reserve(frame);
+         }
+     }
+ }

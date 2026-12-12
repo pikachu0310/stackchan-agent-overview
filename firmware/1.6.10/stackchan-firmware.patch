@@ -1,0 +1,166 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3982a6e..b669a5c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -7,7 +7,7 @@ if(CMAKE_GENERATOR MATCHES "^Ninja")
+     set(CMAKE_NINJA_FORCE_RESPONSE_FILE TRUE CACHE INTERNAL "Use Ninja response files")
+ endif()
+ 
+-set(PROJECT_VER "1.6.9")
++set(PROJECT_VER "1.6.10")
+ add_definitions(-DFIRMWARE_VERSION=\"${PROJECT_VER}\")
+ 
+ # Add this line to disable the specific warning
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index 997c327..1e5db1d 100644
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -339,6 +339,9 @@ idf_component_get_property(ML307_DIR 78__esp-ml307 COMPONENT_DIR)
+ set_property(SOURCE hal/board/stackchan_ws.cc APPEND PROPERTY COMPILE_OPTIONS "-I${ML307_DIR}/src/esp")
+ set_property(SOURCE "${XIAOZHI_MAIN_DIR}/application.cc" "${XIAOZHI_MAIN_DIR}/protocols/websocket_protocol.cc"
+              APPEND PROPERTY COMPILE_DEFINITIONS STACKCHAN_WS_DIAG=1)
++set_property(SOURCE "${XIAOZHI_MAIN_DIR}/audio/audio_service.cc"
++             "${XIAOZHI_MAIN_DIR}/audio/engines/afe_audio_engine.cc"
++             APPEND PROPERTY COMPILE_DEFINITIONS STACKCHAN_AUDIO_PSRAM=1)
+ 
+ target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_23)
+ target_compile_options(${COMPONENT_LIB} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++23>)
+diff --git a/main/hal/board/stackchan_memory.cc b/main/hal/board/stackchan_memory.cc
+new file mode 100644
+index 0000000..f02f5ec
+--- /dev/null
++++ b/main/hal/board/stackchan_memory.cc
+@@ -0,0 +1,92 @@
++#include "stackchan_memory.h"
++
++#include <atomic>
++#include <cstdio>
++#include <cstring>
++#include <cJSON.h>
++#include <esp_memory_utils.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++#include <freertos/idf_additions.h>
++#include <esp_task.h>
++
++namespace stackchan_memory {
++namespace {
++std::atomic<unsigned> queue_size{0}, queue_external{0}, opus_capacity{0};
++std::atomic<int> afe_internal{0}, afe_psram{0};
++std::atomic<unsigned> feed_size{0}, fetch_size{0}, rx_min_free{0};
++
++// Only long-lived tasks. This MCP handler runs on the application task,
++// which also stops audio for an upgrade or reboot. No cached task handles.
++struct Stack {
++    const char* name;
++    unsigned bytes;
++};
++constexpr Stack stacks[] = {
++    {"opus_codec", 24576}, {"main", ESP_TASK_MAIN_STACK}, {"taskLVGL", 7168},
++    {"audio_input", 6144}, {"audio_output", 4096}, {"audio_afe", 4096},
++    {"stackchan", 4096}, {"esp_timer", ESP_TASK_TIMER_STACK},
++    {"sys_evt", ESP_TASKD_EVENT_STACK}, {"tcpip", ESP_TASK_TCPIP_STACK},
++};
++}  // namespace
++
++void RecordCodec(unsigned queue_bytes, bool external, int opus_bytes)
++{
++    queue_size = queue_bytes;
++    queue_external = external;
++    opus_capacity = opus_bytes > 0 ? unsigned(opus_bytes) : 0;
++}
++
++void RecordAfe(int internal_delta, int psram_delta, unsigned feed_bytes, unsigned fetch_bytes)
++{
++    // Whole-heap deltas around AFE creation can include other concurrent allocations.
++    afe_internal = internal_delta;
++    afe_psram = psram_delta;
++    feed_size = feed_bytes;
++    fetch_size = fetch_bytes;
++}
++
++void ObserveRequest(const cJSON* payload)
++{
++    // A receive task may exit during disconnect. Only inspect its own stack,
++    // while parsing this request, before the MCP call is queued on main.
++    const auto* params = cJSON_GetObjectItemCaseSensitive(payload, "params");
++    const auto* name = cJSON_GetObjectItemCaseSensitive(params, "name");
++    if (cJSON_IsString(name) && strcmp(name->valuestring, "self.get_task_stacks") == 0) {
++        rx_min_free = strcmp(pcTaskGetName(nullptr), "tcp_receive") == 0
++                          ? uxTaskGetStackHighWaterMark(nullptr) : 0;
++    }
++}
++
++std::string TaskStacks()
++{
++    static_assert(sizeof(StackType_t) == 1);  // ESP-IDF returns high-water marks in bytes.
++    std::string json;
++    json.reserve(1536);
++    char row[224];
++    snprintf(row, sizeof(row),
++             "{\"queue_bytes\":%u,\"queue_psram\":%s,\"opus_capacity\":%u,"
++             "\"afe_internal_delta\":%d,\"afe_psram_delta\":%d,"
++             "\"afe_feed_bytes\":%u,\"afe_fetch_bytes\":%u,\"tasks\":{",
++             queue_size.load(), queue_external.load() ? "true" : "false", opus_capacity.load(),
++             afe_internal.load(), afe_psram.load(), feed_size.load(), fetch_size.load());
++    json += row;
++    auto append = [&](const Stack& stack, unsigned remaining, bool external) {
++        if (remaining > stack.bytes) return;
++        snprintf(row, sizeof(row),
++                 "%s\"%s\":{\"size\":%u,\"min_free\":%u,\"peak_used\":%u,\"psram\":%s}",
++                 json.back() == '{' ? "" : ",", stack.name, stack.bytes, remaining,
++                 stack.bytes - remaining, external ? "true" : "false");
++        json += row;
++    };
++    for (const auto& stack : stacks) {
++        if (auto handle = xTaskGetHandle(stack.name)) {
++            append(stack, uxTaskGetStackHighWaterMark(handle),
++                   esp_ptr_external_ram(xTaskGetStackStart(handle)));
++        }
++    }
++    if (const auto rx = rx_min_free.load()) append({"tcp_receive", 4096}, rx, false);
++    json += "}}";
++    return json;
++}
++}  // namespace stackchan_memory
+diff --git a/main/hal/board/stackchan_memory.h b/main/hal/board/stackchan_memory.h
+new file mode 100644
+index 0000000..4e0ec8a
+--- /dev/null
++++ b/main/hal/board/stackchan_memory.h
+@@ -0,0 +1,12 @@
++#pragma once
++
++#include <string>
++
++struct cJSON;
++
++namespace stackchan_memory {
++void RecordCodec(unsigned queue_bytes, bool external, int opus_bytes);
++void RecordAfe(int internal_delta, int psram_delta, unsigned feed_bytes, unsigned fetch_bytes);
++void ObserveRequest(const cJSON* payload);
++std::string TaskStacks();
++}  // namespace stackchan_memory
+diff --git a/main/hal/hal_mcp.cpp b/main/hal/hal_mcp.cpp
+index 18b6299..523ad4a 100644
+--- a/main/hal/hal_mcp.cpp
++++ b/main/hal/hal_mcp.cpp
+@@ -10,6 +10,7 @@
+ #include <apps/common/common.h>
+ #include "board/hal_bridge.h"
+ #include "board/stackchan_camera.h"
++#include "board/stackchan_memory.h"
+ #include <stackchan/modifiers/idle_motion.h>
+ #include <stackchan/modifiers/gaze_lead.h>
+ #include <esp_heap_caps.h>
+@@ -58,6 +59,10 @@ void Hal::xiaozhi_mcp_init()
+ 
+     // https://github.com/78/xiaozhi-esp32/blob/main/docs/mcp-usage.md
+     auto& mcp_server = McpServer::GetInstance();
++    mcp_server.AddUserOnlyTool("self.get_task_stacks", "Read task stack and audio memory usage in bytes.",
++                               PropertyList(), [](const PropertyList&) -> ToolResult {
++                                   return stackchan_memory::TaskStacks();
++                               });
+ 
+     // System Prompt：
+     // You can control the robot's head. Use get_yaw and get_pitch to sense current position. Use set_yaw for horizontal

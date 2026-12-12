@@ -111,3 +111,32 @@ if ($LASTEXITCODE -ne 0) { throw '書き込みに失敗しました' }
 **確認範囲**　ESP-IDF v6.1 でビルドし、版とイメージを検査。パーティション表と `sdkconfig.h` は 1.6.8 と一致。PC で撮影・圧縮を模擬し、MCP 応答を `takePhoto()` と `imageOf()` に通した。上限・再圧縮・無音撮影で元のバイト列と一致。再圧縮時も撮影 1 回、HTTP 0 回。
 
 **実機は未確認。** 自動配信先への配置、COM3 の使用、書き込みはしていない。1.6.9 を実機で試すかが判断待ち。確認項目は音、プレビュー、写真保存、撮影前後の `internal_min` と `ws_send_failures`、接続の維持。
+
+## 1.6.10
+
+**内部 RAM は約 28 KB 空く見込み。** 1.6.9 の待機時は空き約 16,000 B、最小約 9,070 B、最大連続 7,680 B。引き継ぎでは 1.6.9 の写真は 2 回とも 1.2〜1.4 秒で到着。写真と 30 秒ごとの診断は維持した。
+
+| 主な用途 | 1.6.9 の内訳と変更（B） |
+|---|---|
+| 静的な内部 RAM | `idf.py size-components` と同じ map で DIRAM 207,948 → 204,988。1.6.9 の上位は JPEG 28,478、Bluetooth 21,345、SPI flash 18,995、main 14,422（内部実行コード含む）。main は 11,462 に減少 |
+| Opus | `opus_codec` のスタック 24,576 を同じ容量で PSRAM へ。失敗時は内部で再試行。管理領域 352 は内部のまま |
+| 音声キュー | ELF でデコード 1,336、録音テスト 1,336、送信 328。計 3,000 を音声サービス生成時に一括確保。512 B 超は PSRAM 優先。上限や順序は維持 |
+| マイク・AFE | 10 ms ごとの入力 960 と変換後約 640 を再利用。AFE は従来から PSRAM 優先。60 ms の PCM 1,920 ごとに受け渡し、端数が出たときのコピーと詰め直しを省いた |
+| DMA・Wi-Fi | LVGL 320 × 20 × 2 ＝ 12,800、I2S 出力 5,760・入力 11,520（設定値）。Wi-Fi は固定受信 3 枚で約 4,800、動的上限は受信 6 枚・送信 32 枚。配置はすべて維持 |
+
+キューと Opus スタックを PSRAM に置ければ、静的領域の減少 2,960 ＋ Opus 24,576 ＝ **27,536 B**。キュー分は静的差分に含む。Application は 3,720 → 728 B、測定用の静的変数は 32 B 増。ツール登録などの動的確保分は未控除。
+
+**スタック割当量**　Opus 24,576、main 8,704、taskLVGL 7,168、audio_input 6,144、sys_evt 4,608、audio_output・audio_afe・stackchan・esp_timer・tcp_receive 各 4,096、tcpip 3,584 B。audio_afe は元から PSRAM。
+
+**最大使用量は実機未測定。** 1.6.9 のログに記録がないため容量は縮めていない。1.6.10 で会話・撮影後、この PC から以下で取得する。`peak_used` は割当量から `uxTaskGetStackHighWaterMark` の最小残量を引いた値。`queue_psram` と `tasks.opus_codec.psram` は配置、`afe_*_delta` は AFE 生成前後のヒープ差（他処理を含む）。
+
+```powershell
+$r = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8003/tool' -ContentType 'application/json' -Body '{"name":"self.get_task_stacks","arguments":{}}'
+$r.result | ConvertFrom-Json | ConvertTo-Json -Depth 5
+```
+
+**成果物**　`C:\Users\pikac\github\stackchan-agent\data\firmware-hold\stackchan-1.6.10.bin`（3,786,032 B、SHA-256 `30a5ecf77f74421100e53eb7c1f414ba9b5a88ccdac70796de47210a764c31f3`）。作業場は 1.6.10。[本体側](1.6.10/stackchan-firmware.patch)・[xiaozhi 側](1.6.10/always-listen.patch) は 1.6.9 からの追加差分。
+
+**確認**　ESP-IDF v6.1 でビルドし、版・ハッシュ・設定とパーティション表の一致、差分の適用と逆適用、`scan_secrets.py` を確認。`server.mjs` の `newer` と本体の `Ota::IsNewVersionAvailable` は両方 1.6.10 を新しいと判定。PC の模擬試験で新旧 841,812 サンプルから得た 870 フレームと端数が一致。100 回の入力（失敗 3 回）で作業領域の確保 197 → 2 回。キュー順序、配置切替、測定用 JSON も模擬確認した。
+
+**判断待ち**　1.6.10 を実機で試すかどうか。配信先への配置、COM3 使用、書き込みなし。実機の起動、音声の途切れ、写真、長時間の空き、OTA 時の音声停止・再開は未確認。
