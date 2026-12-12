@@ -772,19 +772,33 @@ function darkFace(f, face) {
     for (const old of readdirSync('data/face-dark').sort().slice(0, -30)) unlinkSync(`data/face-dark/${old}`)
   } catch (e) { log('暗い部屋の顔', e.message) }
 }
-const move = (s, a) => mcp(s, 'tools/call', { name: 'self.robot.set_head_angles', arguments: a })
+// 速く動かすとモーターの音がうるさい（12/13 本人）。見回りと探す動きは 100〜140 に抑える（本体の下限は 100、自然な速さは 150）
+const HEAD_MAX = 140
+const move = (s, a) => mcp(s, 'tools/call', { name: 'self.robot.set_head_angles', arguments: { ...a, speed: Math.min(a.speed ?? 120, HEAD_MAX) } })
 const rnd = (a, b) => Math.round(a + Math.random() * (b - a))
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v))
 // 顔が見えないときの、可愛い動き。見回すついでに顔を探す（動いたあとに撮る）
 async function fidget(s, now) {
   const home = lastFace ?? { yaw: 0, pitch: 20 }, r = Math.random()
-  if (r < 0.45) await move(s, { yaw: clamp(home.yaw + rnd(-40, 40), -70, 70), pitch: rnd(8, 35), speed: rnd(110, 170) }) // ゆっくり見回す
-  else if (r < 0.65) { await move(s, { pitch: clamp(now.pitch + 10, 0, 80), speed: 450 }); await delay(380); await move(s, { pitch: now.pitch, speed: 320 }) } // ぴょこっと
-  else if (r < 0.85) { for (const d of [-14, 14]) { await move(s, { yaw: clamp(now.yaw + d, -80, 80), speed: 380 }); await delay(520) } await move(s, { yaw: now.yaw, speed: 260 }) } // きょろきょろ
-  else await move(s, { yaw: home.yaw, pitch: home.pitch, speed: 140 }) // 最後に顔が見えた方へ戻る
-  await delay(1300) // 止まってから撮る
+  if (r < 0.45) await move(s, { yaw: clamp(home.yaw + rnd(-40, 40), -70, 70), pitch: rnd(8, 35), speed: 100 }) // ゆっくり見回す
+  else if (r < 0.65) { await move(s, { pitch: clamp(now.pitch + 8, 0, 80), speed: 120 }); await delay(900); await move(s, { pitch: now.pitch, speed: 110 }) } // ぴょこっと（ゆっくり）
+  else if (r < 0.85) { for (const d of [-14, 14]) { await move(s, { yaw: clamp(now.yaw + d, -80, 80), speed: 110 }); await delay(1200) } await move(s, { yaw: now.yaw, speed: 100 }) } // きょろきょろ
+  else await move(s, { yaw: home.yaw, pitch: home.pitch, speed: 100 }) // 最後に顔が見えた方へ戻る
+  await delay(1800) // 止まってから撮る（ゆっくり動かすぶん長めに待つ）
 }
-async function glanceFaces(s) {
+// 顔が見えたかを 1 枚ごとに data/face-trace.log へ残す（見落としと見間違いを、あとで写真と合わせて調べる。12/13 本人「顔が見えてるかどうかの判定が上手く動いているかをちゃんと調べたい」）
+function traceFace(why, at, f) {
+  try {
+    const face = f?.faces?.[0]
+    appendFileSync('data/face-trace.log', `${stamp()}\t${why}\t${at ? `${at.yaw},${at.pitch}` : ''}\t${f ? f.bright : '写真なし'}\t${face ? face.join(',') : '-'}\t${f?.faces?.length ?? 0}\n`)
+    if (process.env.STACKCHAN_FACE_SHOTS !== '0') {
+      mkdirSync('data/face-trace', { recursive: true })
+      copyFileSync('data/glance.jpg', `data/face-trace/${stamp().replace(/[: ]/g, '-')}-${face ? 'face' : 'none'}.jpg`)
+      for (const old of readdirSync('data/face-trace').sort().slice(0, -300)) unlinkSync(`data/face-trace/${old}`)
+    }
+  } catch {}
+}
+async function glanceFaces(s, why, at) {
   const p = await takePhoto(GLANCE)
   if (!p) log('顔を見る写真が届かなかった')
   if (!p || dev !== s) return null
@@ -793,6 +807,7 @@ async function glanceFaces(s) {
   if (f.error) { if (++faceFails >= 3) { faceOff = `顔さがしが続けて失敗した（${f.error}）`; log('顔の方を向くのを止めた', faceOff) } else log('顔さがし', f.error); return null }
   faceFails = 0
   lastBright = f.bright ?? lastBright
+  traceFace(why, at, f)
   return f
 }
 const busy = s => ttsOn || !!turn || dev !== s // 声を出している・考えている間は首を動かさない（物音で s.utt が立つたびに止めると、いつまでも数えられない）
@@ -804,7 +819,7 @@ async function faceUser(why) {
     const angles = async () => JSON.parse((await mcp(s, 'tools/call', { name: 'self.robot.get_head_angles', arguments: {} }))?.content?.[0]?.text ?? '{}')
     let now = await angles()
     if (why === 'きょろきょろ') { await fidget(s, now); if (busy(s)) return; now = await angles() }
-    const f = await glanceFaces(s)
+    const f = await glanceFaces(s, why, now)
     if (!f || busy(s)) return
     const face = f.faces?.[0]
     if (face) {
@@ -820,13 +835,13 @@ async function faceUser(why) {
       .filter(a => a && Math.abs(a.yaw - now.yaw) > 15)
     for (const a of tries) {
       if (busy(s)) return
-      await move(s, { ...a, speed: 300 })
-      await delay(1000)
-      const f2 = await glanceFaces(s)
+      await move(s, { ...a, speed: 140 })
+      await delay(1500)
+      const f2 = await glanceFaces(s, '探す', a)
       if (!f2 || busy(s)) return
       if (f2.faces?.[0]) return await aim(s, a, f2, f2.faces[0], '探して見つけた')
     }
-    if (lastFace && !busy(s)) await move(s, { yaw: lastFace.yaw, pitch: lastFace.pitch, speed: 250 })
+    if (lastFace && !busy(s)) await move(s, { yaw: lastFace.yaw, pitch: lastFace.pitch, speed: 120 })
     log('探しても顔が見えない', lastFace ? '最後に顔が見えた方を向いた' : '')
   } catch (e) { log('顔の方を向く', e.message) } finally { facing = false }
 }
@@ -841,8 +856,10 @@ async function aim(s, now, f, face, why) { // 写真の顔の位置から、顔�
   const pitch = Math.round(clamp(now.pitch + CAM.ySign * dy * CAM.vfov, 0, 80))
   lastFace = { yaw, pitch, at: stamp() }
   writeFileSync(FACE_FILE, JSON.stringify(lastFace))
-  if (Math.abs(yaw - now.yaw) < 4 && Math.abs(pitch - now.pitch) < 4) return
-  await move(s, { yaw, pitch, speed: why === '見回り' ? 160 : 250 })
+  // 見回りでは小さなずれで動かない（少し動くたびにモーターが鳴るため）
+  const dead = why === '見回り' ? 8 : 4
+  if (Math.abs(yaw - now.yaw) < dead && Math.abs(pitch - now.pitch) < dead) return
+  await move(s, { yaw, pitch, speed: why === '見回り' ? 100 : 140 })
   lastMove = { t: Date.now(), dx, from: now.yaw, to: yaw }
   if (why !== '見回り') log('顔の方を向いた', why, `${now.yaw},${now.pitch} → ${yaw},${pitch}`, `顔 ${face.join(',')} / ${f.w}x${f.h}`)
 }
@@ -1091,6 +1108,7 @@ const server = http.createServer(async (req, res) => {
         const p = await takePhoto(name === 'self.camera.glance' ? GLANCE : args.question ?? '').catch(e => ({ error: e.message }))
         return json(res, p?.image ? 200 : 500, p?.image ? p : { error: p?.error ?? '写真が届かなかった' })
       }
+      if (name === 'self.robot.set_head_angles' && args) args.speed = Math.min(args.speed ?? 120, HEAD_MAX) // Claude の首振りもゆっくり
       const result = await mcp(dev, 'tools/call', { name, arguments: args })
       const text = result?.content?.map(c => c.text).join('\n') ?? result
       return json(res, result?.isError ? 500 : 200, result?.isError ? { error: text } : { result: text })
