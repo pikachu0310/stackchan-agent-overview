@@ -1,0 +1,139 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -7,7 +7,7 @@
+     set(CMAKE_NINJA_FORCE_RESPONSE_FILE TRUE CACHE INTERNAL "Use Ninja response files")
+ endif()
+ 
+-set(PROJECT_VER "1.6.11")
++set(PROJECT_VER "1.6.13")
+ add_definitions(-DFIRMWARE_VERSION=\"${PROJECT_VER}\")
+ 
+ # Add this line to disable the specific warning
+diff --git a/main/hal/board/stackchan_display.cc b/main/hal/board/stackchan_display.cc
+--- a/main/hal/board/stackchan_display.cc
++++ b/main/hal/board/stackchan_display.cc
+@@ -307,10 +307,10 @@
+             idle_motion_modifier_id_ = -1;
+             return;
+         case 1:
+-            idle_motion_modifier_id_ = stackchan.addModifier(std::make_unique<IdleMotionModifier>(8000, 12000));
++            idle_motion_modifier_id_ = stackchan.addModifier(std::make_unique<IdleMotionModifier>(30000, 60000));
+             return;
+         case 3:
+-            idle_motion_modifier_id_ = stackchan.addModifier(std::make_unique<IdleMotionModifier>(2000, 4000));
++            idle_motion_modifier_id_ = stackchan.addModifier(std::make_unique<IdleMotionModifier>(8000, 15000));
+             return;
+         case 2:
+         default:
+diff --git a/main/stackchan/modifiers/idle_motion.h b/main/stackchan/modifiers/idle_motion.h
+--- a/main/stackchan/modifiers/idle_motion.h
++++ b/main/stackchan/modifiers/idle_motion.h
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #pragma once
++#include <esp_log.h>
+ #include "../modifiable.h"
+ #include "../utils/random.h"
+ #include <smooth_ui_toolkit.hpp>
+@@ -19,7 +20,7 @@
+  */
+ class IdleMotionModifier : public Modifier {
+ public:
+-    IdleMotionModifier(uint32_t interval_min = 4000, uint32_t interval_max = 8000)
++    IdleMotionModifier(uint32_t interval_min = 15000, uint32_t interval_max = 30000)
+         : _interval_min(interval_min), _interval_max(interval_max)
+     {
+         _next_tick = GetHAL().millis() + 1000;  // 启动 1 秒后开始第一次动作
+@@ -85,12 +86,13 @@
+         }
+ 
+         int action = Random::getInstance().getInt(0, 100);
++        ESP_LOGI("idle_motion", "action %d", action);  // stackchan-agent: 待機の首振りをログで数える
+ 
+         if (action < 50) {
+             // 【动作 1：随意环视】使用归一化坐标 (-1.0 ~ 1.0)
+-            float target_x = Random::getInstance().getFloat(-0.4f, 0.4f);   // 左右看
+-            float target_y = Random::getInstance().getFloat(-0.95f, 0.2f);  // 上下看
+-            int speed      = Random::getInstance().getInt(150, 300);
++            float target_x = Random::getInstance().getFloat(-0.3f, 0.3f);   // 左右看
++            float target_y = Random::getInstance().getFloat(-0.6f, 0.1f);  // 上下看
++            int speed      = Random::getInstance().getInt(100, 120);  // stackchan-agent: 速いとモーターがうるさい（12/13）
+ 
+             // mclog::info("action 1: look at normalized ({}, {}) in speed {}", target_x, target_y, speed);
+             motion.lookAtNormalized(target_x, target_y, speed);
+@@ -98,27 +100,27 @@
+             // 【动作 2：微小的观察动作】基于当前位置的小偏移
+             auto current = motion.getCurrentAngles();  // Vector2i(yaw, pitch)
+ 
+-            int diff_yaw   = Random::getInstance().getInt(-150, 150);
+-            int diff_pitch = Random::getInstance().getInt(-80, 80);
++            int diff_yaw   = Random::getInstance().getInt(-100, 100);
++            int diff_pitch = Random::getInstance().getInt(-50, 50);
+ 
+             int target_yaw   = uitk::clamp(current.x + diff_yaw, -800, 800);
+             int target_pitch = uitk::clamp(current.y + diff_pitch, 0, 600);
+-            int speed        = Random::getInstance().getInt(100, 250);
++            int speed        = Random::getInstance().getInt(100, 120);
+ 
+             // mclog::info("action 2: small move to ({}, {}) in speed {}", target_yaw, target_pitch, speed);
+             motion.moveWithSpeed(target_yaw, target_pitch, speed);
+         } else if (action < 90) {
+             // 【动作 3：快速撇一眼】速度快，跨度中等
+-            int target_yaw   = Random::getInstance().getInt(-500, 500);
+-            int target_pitch = Random::getInstance().getInt(100, 400);
+-            int speed        = Random::getInstance().getInt(250, 400);
++            int target_yaw   = Random::getInstance().getInt(-350, 350);
++            int target_pitch = Random::getInstance().getInt(100, 300);
++            int speed        = Random::getInstance().getInt(100, 130);  // stackchan-agent: 速い一瞥をやめ、ゆっくり見る
+ 
+             // mclog::info("action 3: quick glance to ({}, {}) in speed {}", target_yaw, target_pitch, speed);
+             motion.moveWithSpeed(target_yaw, target_pitch, speed);
+         } else {
+             // 【动作 4：yaw 回正】
+-            int target_pitch = Random::getInstance().getInt(50, 400);
+-            int speed        = Random::getInstance().getInt(100, 300);
++            int target_pitch = Random::getInstance().getInt(50, 300);
++            int speed        = 100;
+ 
+             // mclog::info("action 4: go home to (0, {}) in speed {}", target_pitch, speed);
+             motion.moveWithSpeed(0, target_pitch, speed);
+diff --git a/main/stackchan/modifiers/head_pet.h b/main/stackchan/modifiers/head_pet.h
+--- a/main/stackchan/modifiers/head_pet.h
++++ b/main/stackchan/modifiers/head_pet.h
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #pragma once
++#include <esp_log.h>
+ #include "../modifiable.h"
+ #include "../avatar/decorators/decorators.h"
+ #include "../utils/random.h"
+@@ -90,6 +91,8 @@
+             avatar.addDecorator(std::make_unique<avatar::HeartDecorator>(lv_screen_active(), duration, 500));
+         _shy_decorator_id = avatar.addDecorator(std::make_unique<avatar::ShyDecorator>(lv_screen_active(), duration));
+ 
++        // stackchan-agent: 頭のタッチの誤反応で首が動いていないかを、シリアルのログで確かめる
++        ESP_LOGI("head_pet", "swipe -> pet motion");
+         // 动作反馈
+         perform_pet_motion(stackchan);
+     }
+@@ -101,7 +104,7 @@
+         }
+ 
+         stackchan.avatar().setEmotion(_prev_emotion);
+-        stackchan.motion().moveWithSpeed(_prev_yaw, _prev_pitch, 200);
++        stackchan.motion().moveWithSpeed(_prev_yaw, _prev_pitch, 110);  // stackchan-agent: ゆっくり戻す
+ 
+         _in_happy_state = false;
+     }
+@@ -114,7 +117,7 @@
+         }
+ 
+         int action = Random::getInstance().getInt(0, 2);
+-        int speed  = Random::getInstance().getInt(300, 500);
++        int speed  = Random::getInstance().getInt(110, 140);  // stackchan-agent: 速いとモーターがうるさい（12/13）
+ 
+         int32_t target_yaw   = _prev_yaw;
+         int32_t target_pitch = _prev_pitch;
