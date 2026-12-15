@@ -16,6 +16,8 @@ import { createSleep } from './sleep.mjs'
 import { createLights } from './lights.mjs'
 import { sleepPage } from './sleep-page.mjs'
 import { createMetrics, TEST_TEXT } from './speech-metrics.mjs'
+import { command } from './phrases.mjs'
+import { createRecorder } from './rec.mjs'
 
 // wake-bench は専用の作業ディレクトリで fork する。通常の接続からは選べない。
 const wakeBench = process.argv.includes('--wake-bench')
@@ -39,9 +41,10 @@ const FRAME_MS = [20, 40, 60].includes(Number(process.env.TTS_FRAME_MS)) ? Numbe
 const OUT_RATE = 24000, FRAME = OUT_RATE * FRAME_MS / 1000 // マイクの設定は変えない
 const GEMINI = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${process.env.GEMINI_API_KEY}`
 const GEMINI_SEC = 15 * 3600, USED = 'C:/Users/pikac/agents/discord/voice/data/gemini.json' // 通話の Claude と同じ月の上限を分け合う
-// 通話は閉じずにずっと聞く。最後のやり取りから AWAKE の間は何を話しても答える（Gemini で聞く）。
+// 通話は閉じずにずっと聞く。スタックちゃんが声を出し終えてから AWAKE の間だけ、名前なしで話せる（Gemini で聞く）。
+// 聞こえた言葉では延ばさない（前は誰の声でも延び、友達と遊んでいる間ずっと終わらなかった。12/15 本人「1A」）。
 // それを過ぎたら、この PC の Whisper で聞き流し、「スタックちゃん」と呼ばれたときだけ答える（音は PC の外に出ない）
-const AWAKE = 30_000
+const AWAKE = 15_000
 const ALIKE = '(?:[スズサさ][タダツつ]?ッ?|パッ)[クカかく](?:ちゃん|チャン|じゃん|ジャン)' // 部屋がうるさいときの聞き違い（サクちゃん・サッカちゃん・さつかちゃん・スタッカちゃん・パックジャン。12/7 夕方）
 // 12/7 の Whisper。「さっくちゃん」「あさっかちゃん」は呼びかけだけのときに限る。
 const SHORT_CALL = String.raw`^[\s、。！？!?]*(?:あ?さっ[くか]|たっく)ちゃん[\s、。！？!?ー〜~]*$`
@@ -60,9 +63,10 @@ const PROMPT = `あなたは Claude。pikachu0310（本人）の部屋にいる�
 - 体の道具: look（カメラで撮って見る）、move_head（首を動かす。うなずく・そちらを向く）、set_led、set_volume、set_voice（話す速さと声）、recall（前の会話の記録を探す）、set_alarm（決めた時刻に声をかける）、sleep（寝た・起きたの記録と、寝た時刻から起こす目覚まし）。「聞き取りにくい」「速い」と言われたら set_voice で遅くし、「声が小さい」なら set_volume で上げる。「見て」と言われたら look を使う。首は話の流れでときどき動かしてよい。
 - 夜（23時〜6時）や本人が眠そうなときは、とくに短く、やさしく。「何分後に教えて」は set_alarm で入れる。
 - 寝る・起きる: PC が本人の居場所（PC・VR・部屋・出かけている・寝ている）を見ていて、寝たら「寝てから7.5時間・昼12時（寝てから4.5時間はおく）・朝の予定の1時間前（オンラインは30分前）」のうちいちばん早い時刻に起こす。昼に寝ても普通の眠りとして数える。PC からも顔からも声からも30分離れて明かりがついていると、あなたが小さな声で「寝ちゃったのだ？」と聞くことがある。そのあとの「起きてるよ」などには短く返す（返事がなければ寝落ちとみなして、部屋の明かりがつながっていれば消す）。起こし始めたら、本人が PC をさわるか、あなたの前で顔を見せる（ベッドから出た）まで止まらない。「おやすみ」「もう寝る」と言われたら sleep に bed: true を入れて短くおやすみを返す。「明日は8時に起こして」「何時までに起こして」は sleep の wake_by（その夜だけ、ほかの条件より早ければそれを使う）。「何時間寝た？」「何時に起こす？」は sleep で調べて答える。起こしている間に「あと5分」「止めて」と言われても止められない。やさしく、でもベッドから出てあなたの前に来るよう促す。
-- 記憶: 聞いた言葉と返事は全部 PC の data/transcripts に日ごとに残っている。頭が新しくなっても、最初に最近の記録を読ませる。それより前のことや「前に何て言ってた？」は recall で探してから答える。
+- 記憶: 本人と話した言葉と返事は PC の data/transcripts に日ごとに残っている（ひと休み中に聞こえた言葉は 7 日で消す）。頭が新しくなっても、最初に最近の記録を読ませる。それより前のことや「前に何て言ってた？」は recall で探してから答える。
 - 本人の顔の向きは PC がカメラで見て、名前を呼ばれたときと話している間に自動で向く。自分で move_head を使うのは、うなずく・首をかしげる・指された方を見るとき。
-- 自分の仕組み（聞かれたら答える）: ずっと聞いていて、「スタックちゃん」と名前を呼ばれたら起きる。名前だけなら「はーい」と返し、続けて話すと前に短い音を鳴らす。起きてから 30 秒は名前なしで話せて、黙るとひと休みに戻る。ひと休み中の声は PC の Whisper だけで文字にして外に出さず、起きている間は Gemini の文字起こしを使う。1 秒黙ると話し終わり。考えるのは PC で動く Claude、声は VOICEVOX。コードは PC の stackchan-agent。
+- 自分の仕組み（聞かれたら答える）: ずっと聞いていて、「スタックちゃん」と名前を呼ばれたら起きる。名前だけなら「はーい」と返し、続けて話すと前に短い音を鳴らす。返事のあと 15 秒は名前なしで話せて、過ぎるとひと休みに戻る（周りの声では延びない）。「もういいよ」「静かにして」ですぐ終わる。「ゲームするね」と言われたら「ゲーム終わった」まで、名前を呼ばれたときに 1 回だけ答える。ひと休み中の声は PC の Whisper だけで文字にして外に出さず、起きている間は Gemini の文字起こしを使う。1 秒黙ると話し終わり。考えるのは PC で動く Claude、声は VOICEVOX。コードは PC の stackchan-agent。
+- 録音: 直前の 30 分の音だけを PC のメモリーに覚えていて、「今の残して」と言われたら data/recordings に残す。「録音止めて」「録音して」で止める・始める。「今のなし」で直前の 10 分を消す。録音中は体のランプが赤い。寝ている・出かけていると分かっている間は録らない。音は PC の外に出ない。決まった言い方はあなたに届く前に済むが、違う言い方で頼まれたら recording と talk_mode を使う。
 - 本人がほかの人（VRChat や通話の相手）と話していて、あなたに向けた言葉でないときは、[neutral] だけを返して黙る。名前を呼ばれたとき、あなたの返事への返し、あなたへの質問は自分あて。迷ったら自分あてとして短く返す。
 - 調べないと分からないことは、先に「調べるね」と言ってから WebSearch を使う。
 - 照明・予定・連絡・作業など、この場で答えて終わらないことは、あなたにはできない（本人の頼みごとは Claude アプリで受ける決まり）。「メモしたよ。あとで Claude アプリの受付で頼んでね」と短く言い、最後に「【頼まれごと】」に続けて本人の言葉をなるべくそのまま書く。この部分は読み上げず、PC の data/inbox.md に残る。
@@ -96,7 +100,7 @@ function mcp(s, method, params, timeout = 30_000) {
 }
 
 function session(ws, req) {
-  const s = { ws, id: randomUUID(), pending: new Map(), nextId: 1, listening: false, lastActivity: Date.now(), decoder: new OpusScript(16000, 1, OpusScript.Application.VOIP) }
+  const s = { ws, id: randomUUID(), pending: new Map(), nextId: 1, listening: false, openUntil: 0, decoder: new OpusScript(16000, 1, OpusScript.Application.VOIP) }
   s.address = req.socket.remoteAddress
   s.visionHost = process.env.STACKCHAN_HOST ?? (req.socket.localAddress?.replace(/^::ffff:/, '') || HOST)
   resetEar(s)
@@ -147,13 +151,13 @@ async function onJson(s, m) {
     }
   } else if (m.type === 'listen') {
     if (m.state === 'start') {
-      s.listening = true; s.lastActivity = Date.now(); resetEar(s)
-      if (wakeBench) { s.lastActivity = 0; s.bench = { voiced: 0, transcribed: 0, empty: 0 }; return }
+      s.listening = true; resetEar(s)
+      if (wakeBench) { s.bench = { voiced: 0, transcribed: 0, empty: 0 }; return }
       // 最初に聞けるようになった時点でプロセスだけ先に起動。会話の読み込みと送信は ask まで待つ。
       if (s === dev && !brain) wake()
     }
     else if (m.state === 'stop') { s.listening = false; endUtterance(s) }
-    else if (m.state === 'detect') { log('呼びかけ', m.text); s.lastActivity = Date.now() }
+    else if (m.state === 'detect') { log('呼びかけ', m.text); s.openUntil = Date.now() + AWAKE }
   } else if (m.type === 'abort') {
     log('本体が止めた', m.reason ?? '')
     hush(); interrupt()
@@ -176,6 +180,7 @@ function hear(s, data) {
   if (!s.listening || speakingNow) return
   let pcm
   try { pcm = Buffer.from(s.decoder.decode(data)) } catch { return }
+  if (!wakeBench) rec.push(pcm)
   for (let o = 0; o + 640 <= pcm.length; o += 640) frame(s, pcm.subarray(o, o + 640))
 }
 // 部屋の物音に合わせたしきい値。直近 5 秒の音の大きさの下から 2 割の所を物音とみなす。
@@ -187,12 +192,12 @@ function threshold(s, rms) {
   if (s.levelTick % 25 === 1) {
     s.floor = [...h].sort((x, y) => x - y)[Math.floor(h.length * 0.2)]
     // 名前待ちで静かなときだけ下限を緩める。物音の 2.5 倍かつ 110 以上。手動指定は優先する。
-    const quiet = !wakeBaseline && process.env.STACKCHAN_LOUD == null && s.floor < 140 && !s.utt?.awake && !awake(s)
+    const quiet = !wakeBaseline && process.env.STACKCHAN_LOUD == null && s.floor < 140 && !s.utt?.awake && !accepts(s)
     const loud = Math.round(quiet ? Math.max(110, s.floor * 2.5) : Math.max(LOUD, s.floor * 1.5)), was = s.loud ?? LOUD
     if (Math.abs(loud - was) > 40) log('しきい値', `${was} → ${loud}（物音 ${Math.round(s.floor)}）`)
     s.loud = loud
   }
-  return s.loud < LOUD && awake(s) ? LOUD : s.loud ?? LOUD
+  return s.loud < LOUD && accepts(s) ? LOUD : s.loud ?? LOUD
 }
 function frame(s, b) {
   let power = 0
@@ -203,7 +208,7 @@ function frame(s, b) {
     if (!loud) return
     s.utt = { chunks: [...s.pre], voiced: 0, quiet: 0, peak: 0 }
     s.pre = []
-    s.utt.awake = awake(s)
+    s.utt.awake = accepts(s)
   } else s.utt.chunks.push(b)
   const u = s.utt
   u.peak = Math.max(u.peak, rms)
@@ -221,7 +226,7 @@ let whisperBusy = 0, previewAfter = 0
 async function checkName(s, u) {
   const voiced = u.voiced - (u.checkedVoiced ?? 0)
   u.checkedVoiced = u.voiced
-  if (voiced < 20 || u.quiet >= 20 || awake(s) || whisperBusy || performance.now() < previewAfter) return
+  if (voiced < 20 || u.quiet >= 20 || accepts(s) || whisperBusy || performance.now() < previewAfter) return
   const start = Math.max(0, u.chunks.length - 250), end = u.chunks.length
   const controller = u.preview = new AbortController()
   const before = performance.now(), at = u.voiced
@@ -229,7 +234,7 @@ async function checkName(s, u) {
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(6000)])
     const text = await transcribeLocal(Buffer.concat(u.chunks.slice(start)), signal)
     const match = NAME_RE.exec(text)
-    if (!match || s.utt !== u || dev !== s || awake(s)) return
+    if (!match || s.utt !== u || dev !== s || accepts(s)) return
     // 呼びかけ前のテレビなどは渡さない。後ろの用件は最長 2 秒待ってまとめる。
     u.hit = { text: text.slice(match.index), start, end: end + 100, voiced: at }
     log('途中で名前を検出', `${(end / 50).toFixed(1)} 秒地点`)
@@ -268,25 +273,77 @@ function endUtterance(s) {
       const match = NAME_RE.exec(text)
       text = match ? text.slice(match.index) : u.hit.text
     }
-    const asleep = !u.awake && !awake(s)
-    if (asleep && !NAME_RE.test(text)) { if (text) { log('聞き流した', JSON.stringify(text), `peak=${Math.round(u.peak)}`); note('（聞き流し）', text) }; return }
+    const asleep = !u.awake && !accepts(s)
+    // 聞き流した言葉は data/transcripts にだけ残し、7 日で消す（purge）。ログには中身を書かない
+    if (asleep && !NAME_RE.test(text)) { if (text) { log('聞き流した', `${text.length} 文字 peak=${Math.round(u.peak)}`); if (rec.on()) note('（聞き流し）', text) }; return }
     if (!text) return // 言葉にならない音では起きている時間を延ばさない
-    s.lastActivity = Date.now()
     log('聞いた', JSON.stringify(text), `peak=${Math.round(u.peak)}`)
     note('本人', text)
     heardSomeone()
     if (dev !== s) return
     send(s, { type: 'stt', text })
     if (wakeBench) s.listening = false // 1 接続 1 問。合図だけを返し、Claude には渡さない
+    const cmd = wakeBench ? null : command(text, NAME_RE_ALL)
+    if (cmd) { lastTalkAt = Date.now(); return await obey(cmd, s, metric) }
     // 名前を呼ばれたら、考える前にすぐ返す（遠くや寝床からでも、聞こえたと分かるように。12/7 本人「寝る直前とかに遠くで話しかけた時とかの体験をよくしたい」）
     const nameOnly = NAME_RE.test(text) && !text.replace(NAME_RE_ALL, '').replace(/[\s\p{P}ー〜~]/gu, '')
-    if (nameOnly) { if (!turn && !pending.length) { ack('はーい', metric); note('スタックちゃん', 'はーい') }; afterVoice(() => faceUser('呼ばれた')); return }
+    if (nameOnly) { s.next = 'open'; if (!turn && !pending.length) { ack('はーい', metric); note('スタックちゃん', 'はーい') }; afterVoice(() => faceUser('呼ばれた')); return }
     if (asleep) { ack(); afterVoice(() => faceUser('呼ばれた')) }
     if (!wakeBench) heard(text, metric)
   })
   order.catch(e => log(e))
 }
 let ears = Promise.resolve()
+
+// ---- 会話の終わりとゲーム中・直前の録音（12/15 本人「1A、2A」） ----
+// game: 「ゲームするね」のあと。名前を呼ばれたときに 1 回だけ答える。「ゲーム終わった」まで続く（起動し直しても残る）
+const MODE_FILE = 'data/mode.json'
+let game = false
+try { game = !wakeBench && existsSync(MODE_FILE) && !!JSON.parse(readFileSync(MODE_FILE, 'utf8')).game } catch {}
+function setGame(v) { game = v; writeFileSync(MODE_FILE, JSON.stringify({ game })); log(v ? 'ゲーム中にした（呼ばれたときだけ答える）' : 'ふだんの聞き方に戻した') }
+const rec = createRecorder({ log, paused: () => /^(?:寝ている|出かけている)/.test(sleeper.presence() ?? '') })
+// 名前なしの言葉を受けるか。ゲーム中は、考えている間や話の続きでも受けない
+const accepts = s => game ? Date.now() < s.openUntil : awake(s)
+function dropTurn() { // 考えている途中・話している途中の返事をやめる
+  pending = []; clearTimeout(fillerWait)
+  if (turn) { turn.cancelled = turn.drop = true; interrupt() }
+  hush()
+}
+async function obey({ kind, minutes }, s, metric) {
+  log('言いつけ', kind, minutes ?? '')
+  if (kind === 'end' || kind === 'game') dropTurn()
+  let text
+  if (kind === 'end') text = 'はーい、またね。'
+  else if (kind === 'game') { setGame(true); text = 'わかった。名前を呼ばれたときだけ答えるね。' }
+  else if (kind === 'gameEnd') { setGame(false); text = 'おかえり。ふだんの聞き方に戻したよ。' }
+  else text = await recording(kind, minutes)
+  if (dev !== s) return
+  if (kind === 'end') s.next = 'close'
+  note('スタックちゃん', text)
+  const at = epoch
+  send(s, { type: 'llm', emotion: kind === 'end' ? 'neutral' : 'happy', text: '' })
+  metric.source = 'ack'
+  speak(text, at, metric)
+  speaking = speaking.then(drained).then(() => { if (at === epoch && ttsOn && !(turn?.spoke && !turn.drop)) endTts() })
+}
+async function recording(kind, minutes) {
+  if (kind === 'recStop') { rec.set(false); return '録音を止めて、覚えていた分も消したよ。' }
+  if (kind === 'recStart') { rec.set(true); return '録音を始めたよ。直前の30分だけ覚えておくね。' }
+  if (kind === 'forget') { const n = rec.forget(); forgetHeard(); return n ? '直前の10分と、今残した録音を消したよ。' : '直前の10分を消したよ。' }
+  if (!rec.on()) return '今は録音を止めているよ。'
+  const r = await rec.save(minutes).catch(e => { log('録音を残せなかった', e); return undefined })
+  if (r === undefined) return 'ごめんね、録音を残せなかった。'
+  if (!r) return 'まだ録音がたまっていないよ。'
+  return `直前の${r.sec >= 60 ? `${Math.round(r.sec / 60)}分` : `${r.sec}秒`}を残したよ。`
+}
+// 録音中は本体のランプを赤くする。ほかの用で色が変わったら ledRec を消して、次の見回りで付け直す
+function recLed(s) {
+  if (!s.tools?.includes('self.robot.set_led_color') || sleeper.ringing()) return
+  const on = rec.active()
+  if (s.ledRec === on) return
+  s.ledRec = on
+  mcp(s, 'tools/call', { name: 'self.robot.set_led_color', arguments: { red: on ? 60 : 0, green: 0, blue: 0 } }).catch(e => { s.ledRec = undefined; log('録音のランプ', e.message) })
+}
 
 function gemini() { // 通話の Claude と同じ。話している間に送るので、話し終わりからすぐ文字になる
   const ws = new WebSocket(GEMINI), queue = []
@@ -348,7 +405,7 @@ async function transcribeLocal(pcm, preview) {
     const bare = text.replace(/[\s\p{P}ー〜~]/gu, '') === 'スタックちゃん'
     if (bare && !wakeBaseline && plain.replace(/[\s\p{P}ー〜~]/gu, '') === 'スタッフさん') return text
     if (NAME_RE.test(plain)) return bare ? plain : text
-    log('名前の聞き取りを再確認し見送り', JSON.stringify(text), '→', JSON.stringify(plain))
+    log('名前の聞き取りを再確認し見送り', `${plain.length} 文字`)
     return plain
   } finally { whisperBusy-- }
 }
@@ -382,6 +439,29 @@ function note(who, text) {
   const [day, time] = stamp().split(' ')
   try { appendFileSync(`data/transcripts/${day}.md`, `- ${time} ${who}${who.startsWith('（') ? '' : ':'} ${String(text).replace(/\s+/g, ' ').trim()}\n`) } catch (e) { log('記録', e.message) }
 }
+// 聞き流した言葉は 7 日で消す（12/15 本人「2A」）。12/15 までの分は、消す前に本人の返事をこの窓で待っている
+const HEARD_DAYS = 7, PURGE_FROM = '2026-12-16'
+function purge() {
+  try {
+    const limit = new Date(Date.now() - HEARD_DAYS * 86400_000).toLocaleString('sv').slice(0, 10)
+    for (const f of readdirSync('data/transcripts')) {
+      const day = /^(\d{4}-\d{2}-\d{2})\.md$/.exec(f)?.[1]
+      if (!day || day < PURGE_FROM || day >= limit) continue
+      const lines = readFileSync(`data/transcripts/${f}`, 'utf8').split('\n'), keep = lines.filter(l => !/^- [\d:]+ （聞き流し）/.test(l))
+      if (keep.length === lines.length) continue
+      writeFileSync(`data/transcripts/${f}`, keep.join('\n'))
+      log('聞き流した言葉を消した', day, `${lines.length - keep.length} 行`)
+    }
+  } catch (e) { log('聞き流しの掃除', e.message) }
+}
+function forgetHeard() { // 「今のなし」。直前 10 分の聞き流しも消す
+  const from = new Date(Date.now() - 600_000).toLocaleString('sv'), days = new Set([from.slice(0, 10), stamp().slice(0, 10)])
+  for (const day of days) {
+    const p = `data/transcripts/${day}.md`
+    if (existsSync(p)) writeFileSync(p, readFileSync(p, 'utf8').split('\n').filter(l => !(/^- [\d:]+ （聞き流し）/.test(l) && `${day} ${l.slice(2, 10)}` >= from)).join('\n'))
+  }
+}
+if (!wakeBench) { purge(); setInterval(purge, 3600_000) }
 // 新しい頭に読ませる最近の会話（聞き流しは除く）。before より前の分だけ
 function recent(before, limit = 6000) {
   const days = readdirSync('data/transcripts').filter(f => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort().slice(-7)
@@ -465,7 +545,7 @@ function say(t, final) { // 文が1つできるたびに読み上げる
 function finish() {
   const t = turn
   turn = undefined
-  if (t.cancelled) { if (!t.probe) pending.unshift(t.q); return ask() }
+  if (t.cancelled) { if (!t.probe && !t.drop) pending.unshift(t.q); return ask() }
   metrics.mark(t.metric, 'answer_done_s')
   say(t, true)
   if (t.probe) { // 測定を会話や頼まれごととして保存しない
@@ -478,7 +558,7 @@ function finish() {
   if (!t.spoke && !order && !memo) { // 自分あてではないと判断して黙った。ひと休みに戻り、また名前を待つ
     log('黙った', JSON.stringify(t.q))
     note('（黙った）', '')
-    if (dev) { dev.lastActivity = 0; send(dev, { type: 'llm', emotion: 'neutral', text: '' }) }
+    if (dev) { dev.openUntil = 0; send(dev, { type: 'llm', emotion: 'neutral', text: '' }) }
     return ask()
   }
   log('答えた', JSON.stringify(answer))
@@ -529,7 +609,7 @@ function wake() {
   })
   createInterface({ input: b.stderr }).on('line', l => log('claude stderr', l))
   b.stdin.on('error', log)
-  b.on('error', log).on('exit', code => { if (b === brain) { log('頭が止まった', code); brain = undefined; if (turn) { if (!turn.probe) pending.unshift(turn.q); turn = undefined } } })
+  b.on('error', log).on('exit', code => { if (b === brain) { log('頭が止まった', code); brain = undefined; if (turn) { if (!turn.probe && !turn.drop) pending.unshift(turn.q); turn = undefined } } })
 }
 
 // ---- 話す ----
@@ -538,7 +618,11 @@ function hush() { epoch++; playEnd = 0; if (ttsOn) endTts(true) }
 function endTts(interrupted = false) {
   metrics.finish(interrupted)
   ttsOn = false; speakingNow = false
-  if (dev) { send(dev, { type: 'tts', state: 'stop' }); dev.lastActivity = Date.now() }
+  if (!dev) return
+  send(dev, { type: 'tts', state: 'stop' })
+  // 声を出し終えたら、少しの間だけ名前なしで話せる。ゲーム中は、名前だけ呼ばれたとき・こちらから声をかけたときだけ
+  dev.openUntil = (dev.next ? dev.next === 'open' : !game) ? Date.now() + AWAKE : 0
+  dev.next = undefined
 }
 let encoder = new OpusScript(OUT_RATE, 1, OpusScript.Application.AUDIO)
 encoder.setBitrate(48000) // ふだんの約 27kbps だと、ずんだもんの声がざらつく（12/7 本人「ノイズがかかったような感じ」）
@@ -867,7 +951,7 @@ async function aim(s, now, f, face, why) { // 写真の顔の位置から、顔�
 // 見えないときは 8〜15 秒ごとに可愛く動いて探す。暗い（寝ている）ときは動かず、1 分ごとに見るだけ
 let nextLook = 0
 function patrol(s, awakeNow) {
-  if (facing || faceOff || s.utt || ttsOn || turn || existsSync('data/face.pause') || Date.now() < nextLook) return // data/face.pause を置くと見回りを止める（調べるとき用）
+  if (facing || faceOff || s.utt || ttsOn || turn || existsSync('data/face.pause') || !(awakeNow || sleeper.ringing()) || Date.now() < nextLook) return // data/face.pause を置くと見回りを止める（調べるとき用）
   const dark = lastBright < 45 // 明かりを消した部屋は 30 前後、点いていれば 100〜150
   nextLook = Date.now() + (sleeper.ringing() ? 6000 : faceMiss === 0 ? (awakeNow ? 3000 : 8000) : dark ? 60_000 : rnd(8000, 15000)) // 起こしている間は、前に来た顔をすぐ見つけられるよう 6 秒ごと
   const why = faceMiss >= 2 && !dark ? 'きょろきょろ' : '見回り'
@@ -875,7 +959,7 @@ function patrol(s, awakeNow) {
   faceUser(why)
 }
 
-function awake(s) { return Date.now() - s.lastActivity < AWAKE || !!turn || ttsOn || pending.length > 0 }
+function awake(s) { return Date.now() < s.openUntil || !!turn || ttsOn || pending.length > 0 }
 // 起きている時間が過ぎたら、名前を呼ばれるまで聞き流す。本体は 120 秒なにも届かないと通話が切れたとみなすので、ときどき合図を送る
 let tick = 0
 setInterval(() => {
@@ -883,9 +967,12 @@ setInterval(() => {
   if (!s) return
   const now = awake(s)
   if (s.wasAwake && !now) { log('ひと休み（名前を呼ばれるまで聞き流す）'); send(s, { type: 'llm', emotion: 'neutral', text: '' }) }
+  if (s.wasAwake && !now) s.ledRec = undefined
   s.wasAwake = now
+  rec.trim()
+  recLed(s)
   if (++tick % 60 === 0) send(s, { type: 'tts', state: 'keepalive' }) // 本体は知らない state を無視する
-  // 本人の方を向き続ける（12/7 本人「常に自分の方を向いてほしい」）。話している・しゃべっている間は撮らない
+  // 話している間だけ本人の方を向く（12/15 本人「話しかけた時は動いてほしいけど、しばらく話しかけてなかったら止まってほしい」）
   patrol(s, now)
   ring(s)
 }, 1000)
@@ -905,7 +992,7 @@ function ring(s) {
   log('目覚まし', due.message, `${due.rang} 回目`)
   note('スタックちゃん（目覚まし）', due.message)
   send(s, { type: 'llm', emotion: 'happy', text: '' })
-  s.lastActivity = Date.now() // 名前なしで返事できるように起きておく
+  s.next = 'open' // 名前なしで返事できるように起きておく
   speak(due.message, epoch, metrics.begin('alarm'))
   speaking = speaking.then(drained).then(() => { if (!turn?.spoke) endTts() })
 }
@@ -919,7 +1006,7 @@ async function announce(text, emotion = 'happy', { beep, volume } = {}) {
   if (volume !== undefined) { v0 = await getVolume().catch(() => undefined); await devTool('self.audio_speaker.set_volume', { volume }).catch(() => {}) }
   if (dev !== s) return
   send(s, { type: 'llm', emotion, text: '' })
-  s.lastActivity = Date.now()
+  s.next = 'open'
   const at = epoch
   if (beep) play(Promise.resolve(BEEP), '', at)
   speak(text, at, metrics.begin('announce'))
@@ -946,7 +1033,7 @@ const sleeper = createSleep({
   getStatus: deviceStatus,
   screen: b => devTool('self.screen.set_brightness', { brightness: b }).catch(() => {}),
   move: a => devTool('self.robot.set_head_angles', { yaw: -9999, pitch: -9999, ...a }).catch(() => {}),
-  led: (r, g, b) => devTool('self.robot.set_led_color', { red: r, green: g, blue: b }).catch(() => {}),
+  led: (r, g, b) => devTool('self.robot.set_led_color', { red: r, green: g, blue: b }).catch(() => {}).then(() => { if (dev) dev.ledRec = undefined }),
 })
 if (!wakeBench) setInterval(() => sleeper.tick(), 15_000) // 最初の見回りは 15 秒後（立ち上げ直後は本体がまだつながっていないため）
 function heardSomeone() { // 鳴っている目覚ましは、本人が何か言ったら止める
@@ -1083,6 +1170,17 @@ const server = http.createServer(async (req, res) => {
           return json(res, 200, { result: '読み上げた', metric_id: metric.id })
         } finally { measuring-- }
       }
+      if (name === 'talk_mode') { // end: この返事で会話を終える。game: 呼ばれたときだけ。normal: ふだんに戻す
+        if (args?.mode === 'end') { if (dev) dev.next = 'close' }
+        else if (['game', 'normal'].includes(args?.mode)) setGame(args.mode === 'game')
+        else return json(res, 400, { error: 'mode は end・game・normal のどれか' })
+        return json(res, 200, { result: '変えた' })
+      }
+      if (name === 'recording') {
+        const kind = { save: 'save', stop: 'recStop', start: 'recStart', forget: 'forget' }[args?.action]
+        if (!kind) return json(res, 400, { error: 'action は save・stop・start・forget のどれか' })
+        return json(res, 200, { result: await recording(kind, args.minutes) })
+      }
       if (name === 'sleep') return json(res, 200, { result: sleeper.tool(args ?? {}) }) // 寝る合図・起こす時刻・いまの様子
       if (name === 'alarm') { // 目覚まし（サーバー側で持つ。本体がつながっていなくても入れられる）
         if (args.cancel) { alarms = alarms.filter(a => !a.at.includes(args.cancel) &&!a.message.includes(args.cancel)); saveAlarms() }
@@ -1135,7 +1233,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 400, { error: 'action が分からない' })
       }
     }
-    if (url.pathname === '/health') return json(res, 200, { ok: true, connected: !!dev, host: HOST, speaking: ttsOn, thinking: !!turn })
+    if (url.pathname === '/health') return json(res, 200, { ok: true, connected: !!dev, host: HOST, speaking: ttsOn, thinking: !!turn, open: !!dev && accepts(dev), game, recording: rec.active(), recorded_s: rec.seconds() })
     if (url.pathname === '/wifi') { // 本体に Wi-Fi を Bluetooth で渡すページ。Web Bluetooth は localhost なら使える
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       return res.end(readFileSync(new URL('./tools/wifi-setup.html', import.meta.url)))

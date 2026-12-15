@@ -37,6 +37,16 @@ const tools = [
     inputSchema: { type: 'object', properties: { words: { type: 'string' }, date: { type: 'string' } } },
   },
   {
+    name: 'talk_mode', device: 'talk_mode',
+    description: '会話の受け方を変える。end: この返事を最後に会話を終える（「もう大丈夫」「静かにしてて」）。game: ゲームや人との通話の間、名前を呼ばれたときに 1 回だけ答える。normal: ふだんに戻す。',
+    inputSchema: { type: 'object', properties: { mode: { type: 'string', enum: ['end', 'game', 'normal'] } }, required: ['mode'] },
+  },
+  {
+    name: 'recording', device: 'recording',
+    description: '直前 30 分の録音。save: 残す（minutes で直前の何分か。省くと 30 分）。stop: 録音を止めて覚えている分も捨てる。start: また始める。forget: 直前の 10 分と、その間に残したファイルを消す。はっきり頼まれたときだけ使う。',
+    inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['save', 'stop', 'start', 'forget'] }, minutes: { type: 'integer' } }, required: ['action'] },
+  },
+  {
     name: 'sleep', device: 'sleep',
     description: '寝る・起きるの記録と、寝た時刻から起こす目覚まし。「おやすみ」「もう寝る」と言われたら bed: true（部屋の明かりがつながっていれば、少し暗くして 1 分後に消す）。「明日は8時に起こして」「何時までに起こして」は wake_by に "08:00"（次に寝たとき1回だけ。寝てから7.5時間・昼12時・朝の予定の前、より早ければこれを使う）。何も入れなければ、いまの居場所・寝た時刻・起こす予定・最近の眠りを返す。止める・やめる機能はない（本人の決まり: ベッドから出るまで止めない）。',
     inputSchema: { type: 'object', properties: { bed: { type: 'boolean' }, wake_by: { type: 'string' } } },

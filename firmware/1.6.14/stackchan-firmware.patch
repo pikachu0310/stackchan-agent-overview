@@ -1,0 +1,92 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 07d61dc..5232212 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -7,7 +7,7 @@ if(CMAKE_GENERATOR MATCHES "^Ninja")
+     set(CMAKE_NINJA_FORCE_RESPONSE_FILE TRUE CACHE INTERNAL "Use Ninja response files")
+ endif()
+ 
+-set(PROJECT_VER "1.6.13")
++set(PROJECT_VER "1.6.14")
+ add_definitions(-DFIRMWARE_VERSION=\"${PROJECT_VER}\")
+ 
+ # Add this line to disable the specific warning
+diff --git a/main/hal/board/stackchan_display.cc b/main/hal/board/stackchan_display.cc
+index 297111e..3eeeb79 100644
+--- a/main/hal/board/stackchan_display.cc
++++ b/main/hal/board/stackchan_display.cc
+@@ -507,6 +507,7 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
+     bool is_idle      = false;
+     bool is_listening = false;
+     _is_xiaozhi_speaking = strcmp(status, Lang::Strings::SPEAKING) == 0;
++    if (_is_xiaozhi_speaking || speaking_modifier_id_ >= 0) HeadPetModifier::talked();
+ 
+     if (strcmp(status, Lang::Strings::LISTENING) == 0) {
+         if (speaking_modifier_id_ >= 0) {
+@@ -550,9 +551,7 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
+     if (is_idle) {
+         // Start idle motion
+         ESP_LOGW(TAG, "Start idle motion");
+-        if (idle_motion_modifier_id_ < 0 && idle_motion_level_ > 0) {
+-            CreateIdleMotionModifier();
+-        }
++        // stackchan-agent: 待機中は首を振らない（話していない間はモーターを鳴らさない。12/15）
+         if (idle_expression_modifier_id_ < 0) {
+             idle_expression_modifier_id_ = stackchan.addModifier(std::make_unique<IdleExpressionModifier>());
+         }
+diff --git a/main/stackchan/modifiers/head_pet.h b/main/stackchan/modifiers/head_pet.h
+index f10c7fd..91e3b1c 100644
+--- a/main/stackchan/modifiers/head_pet.h
++++ b/main/stackchan/modifiers/head_pet.h
+@@ -38,6 +38,14 @@ public:
+         GetHAL().onHeadPetGesture.disconnect(_signal_connection);
+     }
+ 
++    // stackchan-agent: 話している間と、話し終えて 20 秒だけ、なでられたときに首も動かす。
++    // それ以外は顔とハートだけにする（頭のタッチの誤反応でモーターが鳴らないように。12/15）
++    static void talked()
++    {
++        _talk_until = GetHAL().millis() + 20000;
++        _has_talked = true;
++    }
++
+     void _update(Modifiable& stackchan) override
+     {
+         uint32_t now = GetHAL().millis();
+@@ -104,17 +112,24 @@ private:
+         }
+ 
+         stackchan.avatar().setEmotion(_prev_emotion);
+-        stackchan.motion().moveWithSpeed(_prev_yaw, _prev_pitch, 110);  // stackchan-agent: ゆっくり戻す
++        if (_moved) {
++            _moved = false;
++            stackchan.motion().moveWithSpeed(_prev_yaw, _prev_pitch, 110);  // stackchan-agent: ゆっくり戻す
++        }
+ 
+         _in_happy_state = false;
+     }
+ 
+     void perform_pet_motion(Modifiable& stackchan)
+     {
++        if (!_has_talked || static_cast<int32_t>(_talk_until - GetHAL().millis()) <= 0) {
++            return;
++        }
+         auto& motion = stackchan.motion();
+         if (motion.isModifyLocked() || motion.isMoving()) {
+             return;
+         }
++        _moved = true;
+ 
+         int action = Random::getInstance().getInt(0, 2);
+         int speed  = Random::getInstance().getInt(110, 140);  // stackchan-agent: 速いとモーターがうるさい（12/13）
+@@ -143,6 +158,10 @@ private:
+         motion.moveWithSpeed(target_yaw, target_pitch, speed);
+     }
+ 
++    static inline uint32_t _talk_until = 0;
++    static inline bool _has_talked     = false;
++    bool _moved                        = false;
++
+     // 信号相关
+     int _signal_connection;
+     volatile bool _event_swipe   = false;

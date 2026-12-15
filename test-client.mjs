@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import WebSocket from 'ws'
 import OpusScript from 'opusscript'
 
-const text = process.argv[2] ?? 'こんにちは。きみの名前は？'
+const text = process.argv[2] ?? 'スタックちゃん、きみの名前は？'
 const token = readFileSync('data/token.txt', 'utf8').trim()
 const vv = async (path, body) => fetch('http://127.0.0.1:50021' + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })
 const q = await (await vv(`/audio_query?speaker=8&text=${encodeURIComponent(text)}`)).json()
