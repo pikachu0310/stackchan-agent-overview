@@ -14,7 +14,7 @@
 ## 0. 12/15 の状態（いちばん新しい）
 
 - **会話の終わり方**（本人「1A」）: 名前なしで話せるのは、スタックちゃんが声を出し終えてから 15 秒だけ（`openUntil`）。前は聞こえた言葉のたびに 30 秒延びていて、友達と遊んでいる間ずっと終わらなかった。「もういいよ」などで終わる。「ゲームするね」から「ゲーム終わった」までは、呼ばれたときに 1 回だけ答える（`data/mode.json`）。決まった言い方は `phrases.mjs` がその場で受け、違う言い方は Claude が `talk_mode`・`recording` の道具で受ける。
-- **直前 30 分の録音**（本人「2A」）: `rec.mjs`。README の「直前 30 分の録音」。
+- **直前 30 分の録音**（本人「2A」）: `rec.mjs`。[docs/DETAILS.md](docs/DETAILS.md) の「直前 30 分の録音」。
 - **聞き流した言葉は 7 日で消す**: `server.mjs` の `purge()`。12/16 以降の分が対象。**12/15 までの分**（`data/transcripts` と、中身が載っている `data/stackchan.log`・`data/server.out*.log` の「聞き流した」「見送り」の行）は取り消せない削除なので、本人がこの窓に直接書いた OK を待っている。
 - **会話していない間は首を止める 1.6.14**（`firmware/1.6.14/`、1.6.13 からの差分）: 待機（STANDBY）の首振りをやめ、なでられたときの首の動きは話している間と話し終えて 20 秒だけにした。それ以外は顔とハートだけ。
   - 待機の首振りは、サーバーにつながっていない STANDBY のときだけ動く作りだった。つながっている間は LISTENING なので、首を動かしていた疑いが残るのは頭のタッチの誤反応。
@@ -53,7 +53,7 @@ server.mjs（Node、:8003）
   └ 明かり: lights.mjs（SwitchBot。data/switchbot.json が無ければ何もしない）
 ```
 
-細かい動きは [README.md](README.md)、図は [OVERVIEW.md](OVERVIEW.md)。
+細かい動きは [docs/DETAILS.md](docs/DETAILS.md)、図は [OVERVIEW.md](OVERVIEW.md)。
 
 ## 2. 実家の PC に立てる手順
 
@@ -151,9 +151,9 @@ Wi‑Fi は、スマホのアプリ「StackChan World」（M5Stack のアカウ�
   - `always-listen.patch`: xiaozhi-esp32（v2.5.2）側。ずっと聞くための変更
   - 12/7 の時点で、家の作業場の変更と、この2つの patch は1行も違わないことを確かめた。patch の版は 1.6.6（`PROJECT_VER`）。本体に入っている 1.6.5 の patch は、コミット da5b326 の版
 - ビルド: ESP-IDF v6.1（家は `C:\esp\v6.1\esp-idf`）。`firmware/sdkconfig.defaults.local` に `CONFIG_OTA_URL="http://stackchan-agent.local:8003/xiaozhi/ota/"`。
-- 1.6.6: `CMakeLists.txt` の `PROJECT_VER` を 1.6.6 にしたもの。`data/firmware-hold/stackchan-1.6.6.bin` に置いてあり、本体には入れていない。入れるときは `data/firmware/` に移して本体を再起動する（README の「ケーブルなしで更新する」）。
+- 1.6.6: `CMakeLists.txt` の `PROJECT_VER` を 1.6.6 にしたもの。`data/firmware-hold/stackchan-1.6.6.bin` に置いてあり、本体には入れていない。入れるときは `data/firmware/` に移して本体を再起動する（[firmware/README.md](firmware/README.md) の「Wi-Fi 越しに更新する」）。
 - 実家の PC でビルドしない限り、`.bin` は家の PC にしか無い（`data/` はコミットしていない）。実家では、本体に入っている 1.6.5 のまま使える。
-- **やってはいけないこと**: `sdkconfig` の Wi‑Fi のバッファを PSRAM に置く設定にしない。前に試して、起動のときにサーバーを探す前で止まった（README 41 行）。12/7 にこれを直す案として出したのは誤りで、取り下げる。
+- **やってはいけないこと**: `sdkconfig` の Wi‑Fi のバッファを PSRAM に置く設定にしない。前に試して、起動のときにサーバーを探す前で止まった（[firmware/README.md](firmware/README.md) の「気をつけること」）。12/7 にこれを直す案として出したのは誤りで、取り下げる。
 
 ## 4. 声の途切れ（いちばん大きな残り）
 
@@ -226,7 +226,7 @@ Wi‑Fi は、スマホのアプリ「StackChan World」（M5Stack のアカウ�
   - 声への影響を疑って、`data/face.pause` を置いて止めてあった。途切れの原因は別（1.6.7 で直した）だったので、12/13 に戻した。
 - **写真が撮れない**（17:33、`data/requests.md`）: 「こっち見て」で look を2回呼んで、どちらも「Failed to upload photo」。まだ調べていない。
 - **頭をなでたときの声の反応**: pikachu が「今はやめておく」と言ったので入れていない。
-- **最終的にほしい形**（02:05 の頼み）: 「パソコンのケーブルを抜いた状態でもうまく動くようにしてほしい」。ケーブルなしだと、本体は 30 分さわられないと電源を切る（README）。
+- **最終的にほしい形**（02:05 の頼み）: 「パソコンのケーブルを抜いた状態でもうまく動くようにしてほしい」。ケーブルなしだと、本体は 30 分さわられないと電源を切る（[firmware/README.md](firmware/README.md)）。
 
 ## 5.5 これまでの改善（12/6 夜〜12/7）
 
@@ -263,7 +263,7 @@ Wi‑Fi は、スマホのアプリ「StackChan World」（M5Stack のアカウ�
 - 会話を1往復ためす（本体のふりをする）: `node test-client.mjs "スタックちゃん、今日は何曜日？"`（名前がないと答えない）
 - 会話の終わり方・ゲーム中・録音を通しでためす（今の記録には触らない）: `node tools/talk-test.mjs`
 - 本体の道具を直に呼ぶ: `POST http://127.0.0.1:8003/tool`、本文 `{"name":"<道具>","arguments":{…}}`（say・本体の MCP の道具・`self.upgrade_firmware` など）。
-- ファームの更新を Wi‑Fi で入れる: README の「ケーブルなしで更新する」。
+- ファームの更新を Wi‑Fi で入れる: [firmware/README.md](firmware/README.md) の「Wi-Fi 越しに更新する」。
 
 ## 7. 決まりと注意
 
