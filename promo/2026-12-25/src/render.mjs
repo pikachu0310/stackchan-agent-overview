@@ -28,6 +28,6 @@ if (!check) {
   tone(chime, 1047, 90); tone(chime + .09, 1568, 160)
   writeFileSync(`${dir}/a.pcm`, pcm)
   const out = fileURLToPath(new URL('../stackchan-flow.mp4', import.meta.url))
-  execFileSync('ffmpeg', ['-y', '-loglevel', 'error', '-framerate', String(FPS), '-i', `${dir}/%04d.jpg`, '-f', 's16le', '-ar', String(R), '-ac', '1', '-i', `${dir}/a.pcm`, '-vf', 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-c:v', 'libx264', '-crf', '18', '-preset', 'slow', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', '-shortest', out], { stdio: 'inherit' })
+  execFileSync('ffmpeg', ['-y', '-loglevel', 'error', '-framerate', String(FPS), '-i', `${dir}/%04d.jpg`, '-f', 's16le', '-ar', String(R), '-ac', '1', '-i', `${dir}/a.pcm`, '-vf', 'scale=in_color_matrix=bt601:in_range=pc:out_color_matrix=bt709:out_range=tv,format=yuv420p', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-c:v', 'libx264', '-crf', '18', '-preset', 'slow', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', '-shortest', out], { stdio: 'inherit' })
   rmSync(dir, { recursive: true })
 }

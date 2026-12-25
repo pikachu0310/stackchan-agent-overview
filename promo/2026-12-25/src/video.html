@@ -83,8 +83,8 @@ function render(now) {
   const you = (s, a, b, w, size = 42) => G(on(t, a, b), youBubble(s, w, size))
   const under = (s, a, b) => G(on(t, a, b), T(RX, 936, s, 32, { w: 700, fill: C.soft }))
   // 1 声
-  o += G(on(t, -1, 4.4), youBubble('スタックちゃん、これ何？'.slice(0, Math.max(1, Math.ceil((t - .15) / .09))), 520, 38))
-  if (t > 4.1 && t < 6.3) { const p = seg(t, 4.3, 5.8); o += G(on(t, 4.1, 6.3), packSound(lerp(RX + 110, WX, p), lerp(404, 480, p), t)) }
+  o += G(on(t, -1, 4.3, .12), youBubble('スタックちゃん、これ何？'.slice(0, Math.max(1, Math.ceil((t - .15) / .09))), 520, 38))
+  if (t > 4.25 && t < 6.3) { const p = seg(t, 4.4, 5.8); o += G(cl((t - 4.25) / .12) * on(t, 0, 6.3), packSound(lerp(RX + 110, WX, p), lerp(404, 480, p), t)) }
   // 2 文字にして名前を探す
   if (t > 6 && t < 11) {
     const hit = cl((t - 7.6) / .35)
@@ -103,9 +103,9 @@ function render(now) {
   if (t > 21.8 && t < 23.2) o += G(on(t, 21.8, 23.2), packSound(lerp(WX, RX + 200, seg(t, 22, 23)), lerp(814, 730, seg(t, 22, 23)), t))
   o += bubble('マグカップだよ', 23, 25.2, 420, C.sound)
   // 6 続けて話せる 15 秒
-  o += you('何色？', 25.5, 26.4, 240)
+  o += you('何色？', 25.4, 26.2, 240)
   if (t > 24.4 && t < 28.6) { const left = 1 - cl((t - 24.9) / 14) ; o += G(on(t, 24.6, 29.2), `<rect x="240" y="906" width="320" height="22" rx="11" fill="${C.line}"/><rect x="240" y="906" width="${320 * left}" height="22" rx="11" fill="${C.ink}"/>`) }
-  if (t > 25.9 && t < 28.5) { const p = seg(t, 26.1, 26.7), p2 = seg(t, 26.8, 27.8); o += G(on(t, 25.9, 28.5), packSound(p2 ? lerp(WX, CX - 108, p2) : lerp(RX + 110, WX, p), p2 ? lerp(480, 384, p2) : lerp(404, 480, p), t)) }
+  if (t > 26.1 && t < 28.5) { const p = seg(t, 26.2, 26.75), p2 = seg(t, 26.8, 27.8); o += G(on(t, 26.1, 28.5, .12), packSound(p2 ? lerp(WX, CX - 108, p2) : lerp(RX + 110, WX, p), p2 ? lerp(480, 384, p2) : lerp(404, 480, p), t)) }
 
   if (end) o += G(cl((t - 28.8) / .4), labels() + numbers() + key(1008)) + G(cl((t - 28.8) / .4), T(96, 1060, '図解です。絵は自作。スタックちゃんは、ししかわさん（@stack_chan）が生んだオープンソースのロボットです', 26, { a: 'start', w: 700, fill: C.soft }))
   else {
