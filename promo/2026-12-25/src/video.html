@@ -1,0 +1,124 @@
+<!doctype html><meta charset="utf-8"><title>話しかけてから返事が来るまで（動画の元）</title>
+<link rel="stylesheet" href="node_modules/@fontsource/m-plus-rounded-1c/700.css"><link rel="stylesheet" href="node_modules/@fontsource/m-plus-rounded-1c/800.css">
+<style>html,body{margin:0;background:#f7f4ec}svg{display:block;font-family:"M PLUS Rounded 1c",sans-serif}</style>
+<svg id="v" width="1920" height="1080" viewBox="0 0 1920 1080"></svg>
+<script src="parts.js"></script>
+<script>
+// 時刻 t（秒）だけで絵が決まる。render(t) を 1 コマずつ撮って動画にする（render.mjs）。#fig を付けて開くと README の図
+const LENGTH = 31
+// 動きの無い所を詰める。[ここまで来たら, ここへ飛ぶ]（どちらも下の STEPS と同じ時刻の数え方）
+const CUTS = [[3, 4], [13.2, 14.3]]
+const story = t => CUTS.reduce((s, [a, b]) => s > a ? s + b - a : s, t)
+const CHIME_AT = 9.4 - CUTS.filter(c => c[0] < 9.4).reduce((n, [a, b]) => n + b - a, 0)
+const STEPS = [
+  { at: 0, big: '話しかけてから、返事が来るまで', sub: 'スタックちゃんの中で起きていることを、30 秒の図で' },
+  { at: 2.6, n: 0, big: '声を、自分の PC に送る', sub: 'スタックちゃんは、ずっと聞いている' },
+  { at: 6, n: 1, big: 'PC の中で、名前を探す', sub: '「スタックちゃん」が無ければ、返事はしない' },
+  { at: 10.8, n: 2, big: '名前があれば、Claude が考える', sub: 'このとき家の外へ出るのは、音ではなく文字' },
+  { at: 14.6, n: 3, big: '見ないと分からなければ、写真を撮る', sub: 'Claude が「撮って」と頼み、届いた写真を見る' },
+  { at: 20, n: 4, big: '返事を声にして、話す', sub: '声は PC の中の VOICEVOX が作る' },
+  { at: 24.4, n: 5, big: '返事のあと 15 秒は、名前なしで話せる', sub: 'この間の声は Gemini が文字にする（使わず、PC の中だけでもできる）' },
+  { at: 28.6, big: 'できること・始め方は、README へ', sub: 'github.com/pikachu0310/stackchan-agent-overview' },
+]
+const NAMES = ['送る', '名前を探す', '考える', '見る', '話す', '続ける']
+const KEY = [['1', '声', C.sound], ['2', '名前があれば文字', C.text], ['3', '要るときだけ写真', C.photo], ['4', '返事の文字', C.text], ['5', '作った声', C.sound]]
+const seg = (t, a, b) => ease((t - a) / (b - a)), on = (t, a, b, f = .25) => cl((t - a) / f) * cl((b - t) / f)
+const lerp = (a, b, k) => a + (b - a) * k
+const G = (op, s) => op <= 0 ? '' : `<g opacity="${op}">${s}</g>`
+const RX = 400, RY = 650, WX = 960, CX = 1650 // ロボット・PC・Claude の中心
+const ROAD = { voice: 'M572 570 C640 570 630 480 700 480', text: 'M1190 480 C1310 480 1320 600 1440 600', ask: 'M1440 624 H572', photo: 'M572 664 H1440', reply: 'M1440 800 H1190', speak: 'M730 800 C650 800 650 730 572 730', gem: 'M1190 440 C1310 440 1320 384 1440 384' }
+
+const youBubble = (s, w, size) => box(RX - w / 2, 352, w, 100, { fill: C.ink, stroke: C.ink, r: 30 }) + (w > 400 ? T(RX - 232, 416, s, size, { a: 'start', fill: '#fff' }) : T(RX, 416, s, size, { fill: '#fff' })) + T(RX, 336, 'あなた', 28, { fill: C.soft })
+function stage(t, k, hot) { // k: それぞれの道がどこまで通ったか、hot: いま働いている所
+  let o = `<rect x="1335" y="250" width="585" height="700" fill="${C.out}"/><path d="M1335 250 V950" stroke="${C.ink}" stroke-width="5" stroke-dasharray="2 18" stroke-linecap="round"/>`
+  o += T(96, 300, '机の上', 36, { a: 'start', fill: C.soft }) + T(1880, 300, '家の外', 36, { a: 'end', fill: C.soft })
+  o += box(690, 262, 540, 676, { fill: '#fffdf7', stroke: C.ink, sw: 6, r: 32 }) + T(WX, 322, '自分の PC', 36, { fill: C.soft })
+  o += road(ROAD.voice, C.sound, k.voice) + road(ROAD.text, C.text, k.text) + road(ROAD.photo, C.photo, k.photo) + road(ROAD.reply, C.text, k.reply) + road(ROAD.speak, C.sound, k.speak)
+  if (k.ask) o += road(ROAD.ask, C.text, k.ask)
+  if (k.gem) o += road(ROAD.gem, C.sound, k.gem)
+  if (k.voice >= 1) o += head(732, 480, 0, C.sound)
+  if (k.text >= 1) o += head(1442, 600, 0, C.text)
+  if (k.photo >= 1) o += head(1442, 664, 0, C.photo)
+  if (k.ask >= 1) o += head(568, 624, 180, C.text)
+  if (k.reply >= 1) o += head(1188, 800, 180, C.text)
+  if (k.speak >= 1) o += head(566, 730, 180, C.sound)
+  if (k.gem >= 1) o += head(1442, 384, 0, C.sound)
+  const b = (x, y, w, h, on, c) => box(x, y, w, h, { stroke: on ? c : C.line, sw: on ? 9 : 4 })
+  o += b(730, 356, 460, 232, hot.ear, C.sound) + T(WX, 406, '聞き取り', 40) + T(WX, 562, 'Whisper', 30, { w: 700, fill: C.soft })
+  o += b(730, 700, 460, 212, hot.voice, C.sound) + T(WX, 756, '声を作る', 40) + T(WX, 890, 'VOICEVOX', 30, { w: 700, fill: C.soft })
+  o += b(1440, 470, 420, 440, hot.claude, C.text) + T(CX, 536, 'Claude', 48)
+  return o
+}
+const ALL = { voice: 1, text: 1, photo: 1, reply: 1, speak: 1 }
+const numbers = () => num(630, 530, 1, C.sound) + num(1284, 508, 2, C.text) + num(1284, 664, 3, C.photo) + num(1284, 800, 4, C.text) + num(652, 770, 5, C.sound)
+const labels = () => T(WX, 488, '名前を呼ばれた？', 40, { fill: C.sound }) + T(CX, 700, '考える', 44, { fill: C.text }) + T(WX, 826, '返事 → 声', 40, { fill: C.sound })
+const key = y => { let x = 96; return KEY.map(([n, s, c]) => { const r = num(x + 27, y - 12, n, c) + T(x + 66, y, s, 38, { a: 'start' }); x += 66 + s.length * 38 + 48; return r }).join('') }
+
+function render(now) {
+  const t = story(now)
+  const i = STEPS.findLastIndex(s => t >= s.at), st = STEPS[i], n = st.n, end = t >= 28.6
+  let o = `<rect width="1920" height="1080" fill="${C.paper}"/>`
+  o += G(i ? cl(.35 + (t - st.at) / .3) : 1, T(96, 122, st.big, 76, { a: 'start' }) + T(98, 192, st.sub, 40, { a: 'start', w: 700, fill: C.soft }))
+  const k = { voice: seg(t, 4.3, 5.8), text: seg(t, 11, 12.3), ask: end ? 0 : seg(t, 15, 16.3), photo: seg(t, 17.5, 19), reply: seg(t, 20.3, 21.4), speak: seg(t, 22, 23), gem: end ? 0 : seg(t, 26.7, 27.8) }
+  const think = Math.max(on(t, 12.2, 15), on(t, 18.9, 20.4))
+  o += stage(t, k, { ear: (t > 5.6 && t < 11) || (t > 26 && t < 26.9), voice: t > 21.3 && t < 22.2, claude: think > .5 })
+  // Gemini は、続けて話しているときだけ出てくる
+  o += G(on(t, 25.6, 29.2) * (end ? 0 : 1), box(1440, 334, 420, 100, { stroke: C.sound, sw: t > 27.6 ? 9 : 4 }) + T(CX + 90, 398, 'Gemini', 40))
+  if (think) o += G(think, [0, 1, 2].map(d => `<circle cx="${CX - 44 + d * 44}" cy="586" r="${9 + 6 * Math.max(0, Math.sin(now * 6 - d))}" fill="${C.text}"/>`).join(''))
+
+  // ロボット
+  const r = { look: [0, 0], mouth: 0, mood: 'normal', turn: 0, blink: [1.4, 5, 8.2, 20.8, 25.2, 27.9, 30].some(b => Math.abs(t - b) < .08) ? 1 : 0 }
+  const up = Math.max(on(t, .2, 5.4, .3), on(t, 25.6, 27.6, .3)), q = on(t, 16.1, 18, .35)
+  r.look = [-q, -.7 * up + .9 * q]; r.turn = -q
+  if (t >= 9.4 && t < 10.7) r.mood = 'happy'
+  if (t >= 12 && t < 16) r.mood = 'doubt'
+  if (t > 23 && t < 24.7) { r.mood = 'happy'; r.mouth = .5 + .5 * Math.sin(t * 17) * Math.sin(t * 7.3) }
+  o += robot(RX, RY, 1, r) + mug(138, 838, 1.05)
+  // 撮る: ねらいの枠がマグカップに合い、枠の中だけ光る
+  const f = on(t, 16.3, 17.6, .2)
+  if (f) { const g = lerp(1.35, 1, seg(t, 16.3, 16.8)); o += G(f, `<g transform="translate(146 838) scale(${g})"><rect x="-84" y="-76" width="168" height="152" rx="10" fill="#fff" opacity="${on(t, 16.9, 17.25, .1)}"/><path d="M-84 -40 V-76 H-48 M48 -76 H84 V-40 M84 40 V76 H48 M-48 76 H-84 V40" fill="none" stroke="${C.photo}" stroke-width="9"/></g>`) }
+
+  const bubble = (s, a, b, w, c, size = 42) => G(on(t, a, b), `<path d="M${RX - w / 2 + 30} 350 h${w - 60} a30 30 0 0 1 30 30 v36 a30 30 0 0 1 -30 30 h${-(w - 60) / 2 + 26} l-26 34 l-26 -34 h${-(w - 60) / 2 + 26} a30 30 0 0 1 -30 -30 v-36 a30 30 0 0 1 30 -30 z" fill="#fff" stroke="${c}" stroke-width="6" stroke-linejoin="round"/>` + T(RX, 414, s, size))
+  // 人の声は黒い吹き出しと「あなた」、ロボットの声は下に尖った白い吹き出し
+  const you = (s, a, b, w, size = 42) => G(on(t, a, b), youBubble(s, w, size))
+  const under = (s, a, b) => G(on(t, a, b), T(RX, 936, s, 32, { w: 700, fill: C.soft }))
+  // 1 声
+  o += G(on(t, -1, 4.3, .12), youBubble('スタックちゃん、これ何？'.slice(0, Math.max(1, Math.ceil((t - .15) / .09))), 520, 38))
+  if (t > 4.25 && t < 6.3) { const p = seg(t, 4.4, 5.8); o += G(cl((t - 4.25) / .12) * on(t, 0, 6.3), packSound(lerp(RX + 110, WX, p), lerp(404, 480, p), t)) }
+  // 2 文字にして名前を探す
+  if (t > 6 && t < 11) {
+    const hit = cl((t - 7.6) / .35)
+    o += G(on(t, 6.1, 11.1), `<rect x="752" y="442" width="${262 * hit}" height="66" rx="12" fill="#ffd9a8"/><text x="766" y="488" font-size="35" font-weight="800" fill="${C.text}">スタックちゃん<tspan dx="12">これ何？</tspan></text>`)
+    o += G(on(t, 7.9, 11), `<path d="M1088 552 l12 12 l24 -28" fill="none" stroke="${C.sound}" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>`)
+  }
+  o += bubble('♪ ピコン', 9.4, 11, 300, C.sound) + under('「聞こえた」の合図', 9.4, 11)
+  // 3 考える
+  if (t > 10.8 && t < 13) { const p = seg(t, 11, 12.3); o += G(on(t, 10.8, 13), packText(lerp(WX, CX, p), lerp(480, 690, p), 'これ何？', 230)) }
+  o += under('考え中の顔', 12.3, 15)
+  // 4 撮って → 写真
+  if (t > 14.7 && t < 16.6) o += G(on(t, 14.7, 16.6), packText(lerp(CX, RX + 250, seg(t, 15, 16.3)), 640, '撮って', 190))
+  if (t > 17.2 && t < 20.3) { const p = seg(t, 17.5, 19); o += G(on(t, 17.2, 20.3), packPhoto(lerp(RX + 250, CX, p), lerp(640, 720, p))) }
+  // 5 返事
+  if (t > 20 && t < 22) { const p = seg(t, 20.3, 21.4); o += G(on(t, 20, 22), packText(lerp(CX, WX, p), 814, 'マグカップだよ', 330)) }
+  if (t > 21.8 && t < 23.2) o += G(on(t, 21.8, 23.2), packSound(lerp(WX, RX + 200, seg(t, 22, 23)), lerp(814, 730, seg(t, 22, 23)), t))
+  o += bubble('マグカップだよ', 23, 25.2, 420, C.sound)
+  // 6 続けて話せる 15 秒
+  o += you('何色？', 25.4, 26.2, 240)
+  if (t > 24.4 && t < 28.6) { const left = 1 - cl((t - 24.9) / 14) ; o += G(on(t, 24.6, 29.2), `<rect x="240" y="906" width="320" height="22" rx="11" fill="${C.line}"/><rect x="240" y="906" width="${320 * left}" height="22" rx="11" fill="${C.ink}"/>`) }
+  if (t > 26.1 && t < 28.5) { const p = seg(t, 26.2, 26.75), p2 = seg(t, 26.8, 27.8); o += G(on(t, 26.1, 28.5, .12), packSound(p2 ? lerp(WX, CX - 108, p2) : lerp(RX + 110, WX, p), p2 ? lerp(480, 384, p2) : lerp(404, 480, p), t)) }
+
+  if (end) o += G(cl((t - 28.8) / .4), labels() + numbers() + key(1008)) + G(cl((t - 28.8) / .4), T(96, 1060, '図解です。絵は自作。スタックちゃんは、ししかわさん（@stack_chan）が生んだオープンソースのロボットです', 26, { a: 'start', w: 700, fill: C.soft }))
+  else {
+    if (n !== undefined) NAMES.forEach((s, j) => { const x = 96 + j * 192; o += `<rect x="${x}" y="978" width="178" height="10" rx="5" fill="${j <= n ? C.ink : C.line}"/>` + T(x, 1034, s, 32, { a: 'start', w: j === n ? 800 : 700, fill: j === n ? C.ink : '#767c88' }) })
+    o += T(1880, 1034, '図解です。会話は例で、実際の速さとは違います', 26, { a: 'end', w: 700, fill: C.soft })
+  }
+  document.getElementById('v').innerHTML = o
+}
+function figure() {
+  const v = document.getElementById('v')
+  v.setAttribute('viewBox', '0 230 1920 810'); v.setAttribute('height', 810)
+  v.innerHTML = `<rect width="1920" height="1080" fill="${C.paper}"/>` + stage(0, ALL, {}) + robot(RX, RY, 1) + mug(138, 838, 1.05) + youBubble('スタックちゃん、これ何？', 520, 38)
+    + labels() + numbers() + key(1008)
+}
+location.hash === '#fig' ? figure() : render(+(new URLSearchParams(location.search).get('t') ?? 0))
+</script>
